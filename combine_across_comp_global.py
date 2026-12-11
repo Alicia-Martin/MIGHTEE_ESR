@@ -8,6 +8,25 @@ from prettytable import PrettyTable
 from combine_all_galaxies import DEFAULT_MIN_POINTS, global_dir_name
 
 
+def pow_calls(s):
+    """(start, end) of the argument string of every pow(...) call in s."""
+    out, i = [], 0
+    while (i := s.find("pow(", i)) >= 0:
+        j, depth = i + 4, 1
+        while depth:
+            depth += {"(": 1, ")": -1}.get(s[j], 0)
+            j += 1
+        out.append((i + 4, j - 1))
+        i += 4
+    return out
+
+
+def nested_pow(s):
+    """True if a pow(...) appears inside the arguments of another pow(...),
+    e.g. pow(x,(pow(Abs(a0),x)))."""
+    return any("pow(" in s[a:b] for a, b in pow_calls(s))
+
+
 def load_global_final(data_dir, base_run_name, rho_tag, comp, min_points=None):
     out_dir = os.path.join(data_dir, "fitting", "output", f"output_{base_run_name}_{rho_tag}",
                             global_dir_name(min_points), f"comp{comp}")
@@ -75,27 +94,37 @@ def rank_across_comps(args, rho_tag, comps, min_points=None, verbose=True):
         print(f"No global results found for any requested comp ({label}) -- nothing to combine.")
         return
 
-    # Deduplicate by negloglike (same convention as CLASH's combine_comp.py):
-    # a function re-appearing at a higher complexity with an identical
-    # negloglike is the same underlying fit padded with a no-op term, so
-    # keep only the lowest-DL (== lowest-complexity, since DL includes the
-    # aifeyn complexity prior) occurrence.
+    out_dir = os.path.join(args.data_dir, "fitting", "output", f"output_{args.run_name}_{rho_tag}",
+                           global_dir_name(min_points))
+    os.makedirs(out_dir, exist_ok=True)
+
+    # Two tables: every function, and the same ranking without nested powers
+    # (suffix _no_nested_pow). Nested-pow rows are removed before de-duplication,
+    # so a non-nested form with the same -logL is kept rather than dropped.
+    write_ranking(args, all_rows, out_dir, "", label, len(comps), missing_comps, verbose)
+    kept = [r for r in all_rows if not nested_pow(r["function"])]
+    write_ranking(args, kept, out_dir, "_no_nested_pow", label + ", no nested pow",
+                  len(comps), missing_comps, verbose=False)
+
+
+def write_ranking(args, all_rows, out_dir, suffix, label, n_comps, missing_comps, verbose):
+    """De-duplicate rows by -logL, rank by DL, and write
+    global_final_all_comps{suffix}.dat plus the pretty table."""
+    # Duplicates: functions whose summed -logL agree to 0.01 (2 decimal places)
+    # are the same fit written differently, or padded with a no-op term at a
+    # higher complexity; keep only the one with the lowest DL.
     best_by_negloglike = {}
     for row in all_rows:
-        key = round(row["negloglike"], 6)
+        key = round(row["negloglike"], 2)
         if key not in best_by_negloglike or row["DL"] < best_by_negloglike[key]["DL"]:
             best_by_negloglike[key] = row
 
     deduped_rows = sorted(best_by_negloglike.values(), key=lambda r: r["DL"])
 
-    out_dir = os.path.join(args.data_dir, "fitting", "output", f"output_{args.run_name}_{rho_tag}",
-                           global_dir_name(min_points))
-    os.makedirs(out_dir, exist_ok=True)
-
     ptab = PrettyTable()
     ptab.field_names = ["Rank", "Function", "Comp", "DL", "-logL", "Codelen", "AIFeyn"]
 
-    dat_path = os.path.join(out_dir, "global_final_all_comps.dat")
+    dat_path = os.path.join(out_dir, f"global_final_all_comps{suffix}.dat")
     with open(dat_path, "w", newline="") as f:
         writer = csv.writer(f, delimiter=";")
         for rank, row in enumerate(deduped_rows):
@@ -107,10 +136,10 @@ def rank_across_comps(args, rho_tag, comps, min_points=None, verbose=True):
 
     if verbose:
         print(ptab)
-    with open(os.path.join(out_dir, "global_results_pretty_all_comps.txt"), "w") as f:
+    with open(os.path.join(out_dir, f"global_results_pretty_all_comps{suffix}.txt"), "w") as f:
         print(ptab, file=f)
     print(f"\nSaved ({label}): {dat_path}")
-    print(f"Combined {len(comps) - len(missing_comps)}/{len(comps)} complexities, "
+    print(f"Combined {n_comps - len(missing_comps)}/{n_comps} complexities, "
           f"{len(all_rows)} candidate rows -> {len(deduped_rows)} after de-duplication.")
     if not verbose:
         top = ", ".join(f"{r['function']} (comp {r['comp']})" for r in deduped_rows[:3])

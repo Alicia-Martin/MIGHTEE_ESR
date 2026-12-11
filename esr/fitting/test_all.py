@@ -311,7 +311,17 @@ def galaxy_params_polish(likelihood, eq_numpy, integrated, active_params, f_seed
     for inc0 in inc_seeds:
         for f0 in (list(dict.fromkeys(float(f) for f in f_seeds)) if fit_ml else [None]):
             x0 = np.concatenate([active_params, [inc0, likelihood.distance_true] + ([f0] if fit_ml else [])])
-            res = scipy_minimize(obj, x0, method="Nelder-Mead", options={"maxiter": 500})
+            res = scipy_minimize(obj, x0, method="Nelder-Mead", options={"maxiter": int(500 * OPT_SCALE)})
+            if OPT_SCALE > 1:
+                # a stalled simplex: restart it from its own best point while that still helps
+                for _ in range(5):
+                    res2 = scipy_minimize(obj, res.x, method="Nelder-Mead",
+                                          options={"maxiter": int(500 * OPT_SCALE)})
+                    improved = np.isfinite(res2.fun) and res2.fun < res.fun - 1e-6
+                    if np.isfinite(res2.fun) and res2.fun < res.fun:
+                        res = res2
+                    if not improved:
+                        break
             if best_res is None or (np.isfinite(res.fun) and res.fun < best_res.fun):
                 best_res = res
 
@@ -730,7 +740,7 @@ def _optimise_fun_direct_nm_once(
             obj_polish,
             p0,
             method=method if method in ("Nelder-Mead",) else "Nelder-Mead",
-            options={"maxiter": 5000},
+            options={"maxiter": int(5000 * OPT_SCALE)},
         )
 
         # Plain unbounded BFGS: keep whichever of NM/BFGS converges better
@@ -936,6 +946,9 @@ def _optimise_fun_direct_nm_once(
 # (resumed automatically on restart), and clear JAX's compile cache after each
 # function (memory otherwise grows with every function fitted).
 CHECKPOINT_EVERY = int(os.environ.get("ESR_CHECKPOINT_EVERY", 200))
+# Optimiser budget multiplier (ESR_OPT_SCALE or run_esr_mightee.py --opt-scale); 1 = default.
+# >1 scales DIRECT's budget, the number of starts and the Nelder-Mead iteration caps.
+OPT_SCALE = float(os.environ.get("ESR_OPT_SCALE", "1"))
 CLEAR_JAX_CACHES = os.environ.get("ESR_CLEAR_JAX_CACHES", "1") != "0"
 SKIP_PREVIOUS_EQNS = os.environ.get("ESR_SKIP_PREVIOUS", "1") != "0"
 
@@ -1016,6 +1029,10 @@ def optimise_fun_direct_nm(fcn_i, likelihood, *args, stage1_inc_mode=None, **kwa
     Inc with f lowered to bring v_bar under the data (stage1_f_seed). Keeps
     the run with the lowest final (stage-2, joint) loss; same arguments and
     return tuple as before."""
+    if OPT_SCALE != 1:   # larger search budget (OPT_SCALE); explicit kwargs still win
+        for k, v in (("direct_maxfun", 3000), ("direct_maxiter", 3000), ("hybrid_global_n", 10),
+                     ("hybrid_per_combo_n", 2), ("n_shape_candidates", 3)):
+            kwargs.setdefault(k, max(1, int(round(v * OPT_SCALE))))
     best = _optimise_fun_direct_nm_once(fcn_i, likelihood, *args, **kwargs)
     mode = STAGE1_INC_MODE if stage1_inc_mode is None else stage1_inc_mode
     for inc_s in stage1_inc_seeds(likelihood, mode):
@@ -1266,7 +1283,7 @@ def main(comp, likelihood, tmax=90, pmin=-6, pmax=10, print_frequency=50,
     np.savetxt(
         likelihood.temp_dir + "/chi2_comp" + str(comp) + "weights_" + str(rank) + ".dat",
         out_arr,
-        fmt="%.7e",
+        fmt="%.17e",  # all digits: match.py recomputes -logL from these
     )
     if os.path.exists(ckpt_path):
         os.remove(ckpt_path)

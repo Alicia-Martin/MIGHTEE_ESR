@@ -34,6 +34,47 @@ def n_shape_params(fcn):
     return len(set(re.findall(r"a(\d+)", fcn)))
 
 
+def pow_args(s):
+    """(base, exponent) strings of every pow(base,exponent) call in s (top-level comma split)."""
+    out, i = [], 0
+    while (i := s.find("pow(", i)) >= 0:
+        j, depth, comma = i + 4, 1, None
+        while depth:
+            ch = s[j]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            elif ch == "," and depth == 1 and comma is None:
+                comma = j
+            j += 1
+        if comma is not None:
+            out.append((s[i + 4:comma], s[comma + 1:j - 1]))
+        i += 4
+    return out
+
+
+def excluded(fcn, excl):
+    """nested_pow: a pow(...) inside the arguments of another pow(...) (as combine_across_comp_global);
+    xpowx: x in both the base and the exponent of some pow(a,b) (pow(x,x), pow((2*x),(1/x)), ...)."""
+    pa = pow_args(fcn)
+    if "nested_pow" in excl and any("pow(" in a or "pow(" in b for a, b in pa):
+        return True
+    if "xpowx" in excl and any(re.search(r"\bx\b", a) and re.search(r"\bx\b", b) for a, b in pa):
+        return True
+    return False
+
+
+def load_fn_prior(prior_lib, spec, comp, n_rows):
+    """fnprior codelen (replaces aifeyn): <prior_lib>/compl_<comp>/<label>_codelen_<n>_<comp>.txt"""
+    label, n = spec.rsplit("_", 1)
+    path = os.path.join(prior_lib, f"compl_{comp}", f"{label}_codelen_{n}_{comp}.txt")
+    v = np.atleast_1d(np.genfromtxt(path))
+    if len(v) != n_rows:
+        raise ValueError(f"{path}: {len(v)} rows, all_equations_{comp} has {n_rows}")
+    return np.where(np.isfinite(v), v, np.inf)
+
+
 def load_allfcn_and_aifeyn(fn_dir, comp):
     with open(os.path.join(fn_dir, f"compl_{comp}", f"all_equations_{comp}.txt")) as f:
         all_fcn = [s.replace("'", "") for s in f.read().splitlines()]
@@ -152,6 +193,15 @@ def _parse_args():
     p.add_argument("--use-physical-scale", dest="use_physical_scale", action="store_true", default=True)
     p.add_argument("--no-physical-scale", dest="use_physical_scale", action="store_false")
     p.add_argument("--fn-library-dir", default=os.environ.get("ESR_FUNCTION_LIBRARY_DIR"))
+    p.add_argument("--priors", default="aifeyn", help="comma-separated function priors to screen with: "
+                   "aifeyn and/or fnprior labels <label>_<n> (e.g. katz_physics_2,kn_tuned_physics_3); "
+                   "the union of their candidates is written")
+    p.add_argument("--prior-lib", default="fnprior_library/core_maths",
+                   help="fnprior library from compute_fn_priors.py (rows aligned with --fn-library-dir)")
+    p.add_argument("--exclude", default="", help="comma-separated: nested_pow (pow inside a pow) and/or "
+                   "xpowx (x in both base and exponent of a pow(a,b)); excluded functions are neither "
+                   "candidates nor counted in the top-K threshold")
+    p.add_argument("--tag", default="", help="suffix for the candidates file name")
     return p.parse_args()
 
 
@@ -182,19 +232,39 @@ if __name__ == "__main__":
         print(f"WARNING: different galaxy counts per comp {n_incl} -- summed DLs are not "
               f"comparable across comps until every comp has the same galaxies.")
 
-    DL_pairs = []
-    for all_fcn, aifeyn, nll, cl, _, _ in per_comp.values():
-        DL = nll + cl + aifeyn
-        ok = np.isfinite(DL)
-        DL_pairs.extend(zip(DL[ok], nll[ok]))
-    threshold = ranking_threshold(DL_pairs, args.top_k)
-    print(f"Top-{args.top_k} all-local DL threshold across comps {comps}: {threshold:.2f}")
-
+    # One screening per function prior (the fits do not depend on the prior, only the ranking
+    # does); the union of the candidates is written, with the priors that selected each one, so
+    # one nested re-fit serves every prior (build_mixed_ranking.py adds the prior afterwards).
+    excl = {e for e in args.exclude.split(",") if e}
     candidates = []
-    for comp, (all_fcn, aifeyn, nll, cl, shape_cost, _) in per_comp.items():
-        candidates += screen_comp(comp, all_fcn, aifeyn, nll, cl, shape_cost, threshold,
-                                  args.max_subset_size)
+    for prior in [p for p in args.priors.split(",") if p]:
+        DL_pairs, pri = [], {}
+        for comp, (all_fcn, aifeyn, nll, cl, _, _) in per_comp.items():
+            pri[comp] = aifeyn if prior == "aifeyn" else load_fn_prior(args.prior_lib, prior, comp, len(all_fcn))
+            keep = np.array([not excluded(f, excl) for f in all_fcn])
+            DL = np.where(keep, nll + cl + pri[comp], np.inf)
+            ok = np.isfinite(DL)
+            DL_pairs.extend(zip(DL[ok], nll[ok]))
+        threshold = ranking_threshold(DL_pairs, args.top_k)
+        print(f"[{prior}] top-{args.top_k} all-local DL threshold across comps {comps}"
+              f"{' (excluding ' + ','.join(sorted(excl)) + ')' if excl else ''}: {threshold:.2f}")
+        n0 = len(candidates)
+        for comp, (all_fcn, _, nll, cl, shape_cost, _) in per_comp.items():
+            for c in screen_comp(comp, all_fcn, pri[comp], nll, cl, shape_cost, threshold, args.max_subset_size):
+                if not excluded(c["function"], excl):
+                    c["prior"] = prior
+                    candidates.append(c)
+        print(f"[{prior}] {len(candidates) - n0} candidates")
     candidates.sort(key=lambda c: c["DL_optimistic"])
+    # union over priors: one entry per (comp, row, subset), listing the priors that selected it
+    merged = {}
+    for c in candidates:
+        k = (c["comp"], c["row"], tuple(c["global_idx"]))
+        if k in merged:
+            merged[k]["priors"].add(c["prior"])
+        else:
+            merged[k] = dict(c, priors={c["prior"]})
+    candidates = sorted(merged.values(), key=lambda c: c["DL_optimistic"])
 
     # Variant rows of one function (sign/relabelling duplicates, e.g. a0 + 1/x
     # vs -a0 + 1/x) give identical summed fits and gains -- keep one per
@@ -209,16 +279,17 @@ if __name__ == "__main__":
     candidates = unique
     print(f"De-duplicated {n_before} -> {len(candidates)} candidates.")
 
-    out_path = os.path.join(out_dir, f"global_local_candidates_top{args.top_k}.csv")
+    out_path = os.path.join(out_dir, f"global_local_candidates_top{args.top_k}{args.tag}.csv")
     with open(out_path, "w", newline="") as f:
         writer = csv.writer(f, delimiter=";")
         writer.writerow(["comp", "row", "function", "global_idx", "DL_local",
-                         "negloglike_sum", "max_gain", "DL_optimistic"])
+                         "negloglike_sum", "max_gain", "DL_optimistic", "priors"])
         for c in candidates:
             writer.writerow([c["comp"], c["row"], c["function"],
                              ",".join(str(j) for j in c["global_idx"]),
                              f"{c['DL_local']:.4f}", f"{c['negloglike_sum']:.4f}",
-                             f"{c['max_gain']:.4f}", f"{c['DL_optimistic']:.4f}"])
+                             f"{c['max_gain']:.4f}", f"{c['DL_optimistic']:.4f}",
+                             ",".join(sorted(c["priors"]))])
 
     print(f"{len(candidates)} (function, global-subset) candidates; "
           f"{len({(c['comp'], c['row']) for c in candidates})} distinct variant rows.")

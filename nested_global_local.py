@@ -13,6 +13,7 @@ for _var in ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"]:
 os.environ.setdefault("XLA_FLAGS", "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1")
 
 import numpy as np
+import jax
 import jax.numpy as jnp
 from mpi4py import MPI
 from scipy.optimize import minimize
@@ -30,7 +31,7 @@ from screen_global_local import load_allfcn_and_aifeyn
 #
 # Nested optimisation (as in the CLASH paper): an outer Nelder-Mead over the
 # global parameters; at every outer step each galaxy's local parameters
-# (remaining shape params, rho0, rs, Inc, D) are re-optimised with the
+# (remaining shape params, rho0, rs, Inc, D, and f with --fit-ml) are re-optimised with the
 # globals held fixed. The full per-galaxy search (sign enumeration, DIRECT,
 # multi-start) is NOT repeated in the inner loop -- each galaxy is
 # warm-started from its own all-local best fit (and, after the first outer
@@ -46,7 +47,8 @@ from screen_global_local import load_allfcn_and_aifeyn
 #   locals  -- match.compute_function_codelen per galaxy, with the global
 #              entries left out of active_idx (held fixed, not priced), so
 #              snapping and the integral fallback behave exactly as in
-#              match.py; includes Inc/D as in the all-local run.
+#              match.py; includes Inc/D (and f with --fit-ml) as in the
+#              all-local run.
 #   globals -- Fisher = sum over galaxies of each galaxy's d2(-logL)/dg2,
 #              Delta* = sqrt(12/F*), cost log(2) + log(|g|/Delta*), floored
 #              at log(2) (|g| = Delta*) like an unresolved parameter in
@@ -58,7 +60,8 @@ comm = MPI.COMM_WORLD
 rank = comm.Get_rank()
 size = comm.Get_size()
 
-BAD = 1e30
+# Value of an invalid (non-finite) point: worse than any finite -logL.
+BAD = 1e300
 
 
 def log(msg):
@@ -79,18 +82,28 @@ def load_candidates(path, start, end):
     return out
 
 
-def load_allocal_rows(comp, rows, galaxies, data_dir, base_run_name, use_physical_scale):
-    """Per galaxy: {row: (p_full, inc, d, negloglike)} for the requested variant rows."""
+def load_allocal_rows(comp, rows, galaxies, data_dir, base_run_name, use_physical_scale, fit_ml):
+    """Per galaxy: {row: (p_full, galaxy_params, negloglike)} for the requested
+    variant rows. galaxy_params is [Inc, D], or [Inc, D, f] for an f_ml run.
+
+    codelen_matches columns: [nll, codelen, index, params(mpt), Deltas(mpt),
+    Inc, D, (f if fit_ml), Nconv, Niter, times]."""
     rho_tag = "rhoTrue" if use_physical_scale else "rhoFalse"
     mpt = max_param_total(comp, use_physical_scale)
+    n_cols = 3 + 2 * mpt + 2 + (1 if fit_ml else 0) + 3
     out = {}
     for galaxy in galaxies:
         path = os.path.join(galaxy_out_dir(data_dir, base_run_name, rho_tag, galaxy, comp),
                             f"codelen_matches_comp{comp}.dat")
         data = np.atleast_2d(np.genfromtxt(path))
+        if data.shape[1] != n_cols:
+            raise ValueError(f"{path}: {data.shape[1]} columns, expected {n_cols} "
+                             f"({'with' if fit_ml else 'without'} the f column) -- "
+                             f"check --fit-ml against the run being re-fitted.")
+        k = 3 + 2 * mpt
         out[galaxy] = {
-            r: (data[r, 3:3 + mpt].copy(), float(data[r, 3 + 2 * mpt]),
-                float(data[r, 3 + 2 * mpt + 1]), float(data[r, 0]))
+            r: (data[r, 3:3 + mpt].copy(), data[r, k:k + (3 if fit_ml else 2)].astype(float).tolist(),
+                float(data[r, 0]))
             for r in rows
         }
     return out
@@ -99,7 +112,7 @@ def load_allocal_rows(comp, rows, galaxies, data_dir, base_run_name, use_physica
 class GalaxyFit:
     """One galaxy's likelihood for one candidate function, with globals held fixed."""
 
-    def __init__(self, likelihood, fcn, global_idx, p_full, inc, d, max_fun_params, n_extra):
+    def __init__(self, likelihood, fcn, global_idx, p_full, galaxy_params, max_fun_params, n_extra):
         self.lk = likelihood
         self.fcn, eq, integrated = likelihood.run_sympify(fcn, tmax=5, try_integration=False)
         self.nshape = likelihood.nparam_shape
@@ -116,7 +129,9 @@ class GalaxyFit:
         # rho0 and rs are optimised in log10 (they must stay positive, and are ~1e7-1e18)
         self.log_idx = extra_idx
 
-        self.p_ext = np.concatenate([np.asarray(p_full, dtype=float), [inc, d]])
+        # Full parameter vector: [shape (padded), rho0, rs, Inc, D, (f)]
+        self.p_ext = np.concatenate([np.asarray(p_full, dtype=float),
+                                     np.asarray(galaxy_params, dtype=float)])
 
         chi2_fcn = likelihood.get_wrapped_like(likelihood.get_loss(
             eq_numpy, integrated, value="evaluate", include_priors=True))
@@ -124,6 +139,10 @@ class GalaxyFit:
         lk, act = likelihood, self.active_idx_ext
         self.fop = lambda theta: chi2_fcn(jnp.asarray(theta, dtype=float)[act],
                                           lk.xvar, lk.yvar, lk.yerr_lo, lk.yerr_hi)
+        self.fop_jit = jax.jit(self.fop)  # same values, ~10x faster per call
+        self.p_start = self.p_ext.copy()  # the all-local fit
+        self.p_best = self.p_ext.copy()   # locals at the best outer point so far
+        self.nll_start = self.loss(self.p_start)
 
     def _theta(self, g, z):
         theta = self.p_ext.copy()
@@ -140,14 +159,49 @@ class GalaxyFit:
         return z
 
     def loss(self, theta):
-        v = float(self.fop(theta))
-        return v if np.isfinite(v) else BAD
+        v = float(self.fop_jit(theta))
+        return v if np.isfinite(v) and v < BAD else BAD
+
+    def scan_start(self, g):
+        """Best point of a coarse (rho0, rs) grid at globals g, Inc/D/f at their catalogue values.
+        For galaxies whose all-local fit is useless at g: with e.g. a0 ~ 1e200 the fitted rho0
+        compensates, and at the shared a0 the density over/underflows, where Nelder-Mead is stuck."""
+        i_rho0, i_rs = self.log_idx
+        n_gal = self.lk.num_galaxy_params
+        base = self.p_start.copy()
+        base[-n_gal:] = [self.lk.inc_true, self.lk.distance_true, 1.0][:n_gal]
+        shape_local = [j for j in self.shape_idx if j not in set(self.global_idx)]
+        base[self.global_idx] = g
+        best, best_v = base, np.inf
+        for shape in ((None, 1.0, -1.0) if shape_local else (None,)):
+            q = base.copy()
+            if shape is not None:
+                q[shape_local] = shape
+            for lrs in np.arange(-2.0, 3.01, 0.5):
+                for lrho in np.arange(-10.0, 20.01, 0.5):
+                    q[i_rho0], q[i_rs] = 10.0 ** lrho, 10.0 ** lrs
+                    v = self.loss(q)
+                    if v < best_v:
+                        best, best_v = q.copy(), v
+        return best, best_v
 
     def optimise_locals(self, g, maxiter):
         """Polish this galaxy's locals at fixed globals g; warm-start from the last solution."""
-        # A single Nelder-Mead run often stalls short of the minimum here (same
-        # g gave up to ~1 nat different sums depending on the warm start), so
-        # restart it from its own result until it stops improving.
+        # Nelder-Mead restarted from its own result until it stops improving, starting from the
+        # best of: the last solution, the one at the best outer point, or the all-local fit.
+        best_start, start = np.inf, self.p_ext
+        for p in (self.p_ext, self.p_best, self.p_start):
+            trial = p.copy()
+            trial[self.global_idx] = g
+            v = self.loss(trial)
+            if v < best_start:
+                best_start, start = v, trial
+        if not best_start < self.nll_start + 50.0 and len(self.log_idx) == 2:
+            trial, v = self.scan_start(g)
+            if v < best_start:
+                best_start, start = v, trial
+        if np.isfinite(best_start):
+            self.p_ext = start
         z, best = self._z(), np.inf
         for _ in range(3):
             res = minimize(lambda z: self.loss(self._theta(g, z)), z, method="Nelder-Mead",
@@ -192,8 +246,8 @@ def fit_candidate(cand, galaxies_mine, likelihoods, allocal, aifeyn, max_fun_par
     g_idx = cand["global_idx"]
     fits = []
     for galaxy in galaxies_mine:
-        p_full, inc, d, _ = allocal[galaxy][cand["row"]]
-        fits.append(GalaxyFit(likelihoods[galaxy], cand["function"], g_idx, p_full, inc, d,
+        p_full, galaxy_params, _ = allocal[galaxy][cand["row"]]
+        fits.append(GalaxyFit(likelihoods[galaxy], cand["function"], g_idx, p_full, galaxy_params,
                               max_fun_params, n_extra))
 
     # Outer start: median of the galaxies' own all-local values for each global param
@@ -205,10 +259,15 @@ def fit_candidate(cand, galaxies_mine, likelihoods, allocal, aifeyn, max_fun_par
     simplex = np.vstack([g0] + [g0 + step[j] * np.eye(len(g_idx))[j] for j in range(len(g_idx))])
 
     n_eval = [0]
+    best_val = [np.inf]
 
     def outer(g):
         n_eval[0] += 1
         val = total_loss(fits, np.asarray(g, dtype=float), inner_maxiter)
+        if val < best_val[0]:
+            best_val[0] = val
+            for f in fits:
+                f.p_best = f.p_ext.copy()
         if trace:
             log(f"    outer {n_eval[0]}: g={np.asarray(g).tolist()}  sum(-logL)={val:.4f}")
         return val
@@ -225,7 +284,13 @@ def fit_candidate(cand, galaxies_mine, likelihoods, allocal, aifeyn, max_fun_par
     # Code length
     local_cl, local_nll, fisher_g = 0.0, 0.0, np.zeros(len(g_idx))
     for f in fits:
-        cl, nll, fg = f.codelen(g_best)
+        try:
+            cl, nll, fg = f.codelen(g_best)
+        except (OverflowError, FloatingPointError, ValueError) as err:
+            # e.g. a local parameter that ran off to ~1e300: no codelen, so the candidate
+            # gets DL = inf (dropped by build_mixed_ranking.py) instead of killing the job
+            print(f"codelen failed for {cand['function']} (rank {rank}): {err}", flush=True)
+            cl, nll, fg = np.inf, np.inf, np.full(len(g_idx), np.nan)
         local_cl += cl
         local_nll += nll
         fisher_g += np.where(np.isfinite(fg), fg, np.nan)
@@ -237,16 +302,19 @@ def fit_candidate(cand, galaxies_mine, likelihoods, allocal, aifeyn, max_fun_par
     ok = np.isfinite(fisher_g) & (fisher_g > 0)
     Sigma[ok] = 1.0 / np.sqrt(fisher_g[ok])
     used_integral = False
-    if not np.all(ok):
+    if not np.all(ok) and np.isfinite(local_nll + local_cl):
         # Same fallback as match.py, on the summed likelihood with locals fixed
         used_integral = True
 
         def fop_total(gv):
             return comm.allreduce(sum(f.loss(_with_g(f, gv)) for f in fits), op=MPI.SUM)
 
-        Sigma = match.get_sigma_from_integral(
-            g_best.copy(), Sigma, fop_total, fop_total(g_best),
-            active_idx=np.where(~ok)[0], fcn_i=cand["function"], number_points=10**3)
+        try:  # every rank runs the same collective calls, so they all fail at the same place
+            Sigma = match.get_sigma_from_integral(
+                g_best.copy(), Sigma, fop_total, fop_total(g_best),
+                active_idx=np.where(~ok)[0], fcn_i=cand["function"], number_points=10**3)
+        except OverflowError:
+            local_nll = np.inf
         Sigma[np.isnan(Sigma)] = np.inf
 
     Delta = np.sqrt(12.0) * Sigma
@@ -295,7 +363,12 @@ def _parse_args():
                    help="Catalogue the all-local fits being re-fitted were run on.")
     p.add_argument("--data-dir", default=os.getcwd(), help="Where fitting/output/... lives.")
     p.add_argument("--out-dir", default=None)
-    p.add_argument("--run-name", default="mightee")
+    p.add_argument("--run-name", default="mightee",
+                   help="Base run name, as given to run_esr_mightee.py. With --fit-ml the "
+                        "results are read from the '<run-name>_fml' folders.")
+    p.add_argument("--fit-ml", action="store_true",
+                   help="Re-fit an f_ml run: the stellar M/L factor f is a local "
+                        "parameter of each galaxy, like Inc and D, with its prior.")
     p.add_argument("--use-physical-scale", dest="use_physical_scale", action="store_true", default=True)
     p.add_argument("--no-physical-scale", dest="use_physical_scale", action="store_false")
     p.add_argument("--fn-library-dir", default=os.environ.get("ESR_FUNCTION_LIBRARY_DIR"))
@@ -306,8 +379,11 @@ if __name__ == "__main__":
     args = _parse_args()
     fn_dir = resolve_fn_dir(args.fn_library_dir)
     rho_tag = "rhoTrue" if args.use_physical_scale else "rhoFalse"
+    # Same folder naming as run_esr_mightee.py: an f_ml run lives under <run-name>_fml
+    fit_ml = args.fit_ml or args.run_name.endswith("_fml")
+    base_run_name = args.run_name if (not fit_ml or args.run_name.endswith("_fml")) else f"{args.run_name}_fml"
     out_dir = args.out_dir or os.path.join(args.data_dir, "fitting", "output",
-                                           f"output_{args.run_name}_{rho_tag}", "MIXED")
+                                           f"output_{base_run_name}_{rho_tag}", "MIXED")
     if rank == 0:
         os.makedirs(out_dir, exist_ok=True)
 
@@ -316,13 +392,14 @@ if __name__ == "__main__":
     galaxies_mine = galaxies[rank::size]
 
     candidates = load_candidates(args.candidates, args.start, args.end)
-    log(f"{len(candidates)} candidates, {len(galaxies)} galaxies over {size} rank(s)")
+    log(f"{len(candidates)} candidates, {len(galaxies)} galaxies over {size} rank(s), "
+        f"run {base_run_name}_{rho_tag}, fit_ml={fit_ml}")
 
     n_extra = 2 if args.use_physical_scale else 0
     likelihoods = {
         g: MIGHTEELikelihood(data_file=args.data_file, name=g, run_name=f"mixed_{g}",
                              data_dir=os.getcwd(), use_physical_scale=args.use_physical_scale,
-                             fn_library_dir=fn_dir)
+                             fn_library_dir=fn_dir, fit_ml=fit_ml)
         for g in galaxies_mine
     }
 
@@ -341,7 +418,7 @@ if __name__ == "__main__":
         _, aifeyn = load_allfcn_and_aifeyn(fn_dir, comp)
         mpt = max_param_total(comp, args.use_physical_scale)
         allocal = load_allocal_rows(comp, sorted({c["row"] for c in comp_cands}), galaxies_mine,
-                                    args.data_dir, args.run_name, args.use_physical_scale)
+                                    args.data_dir, base_run_name, args.use_physical_scale, fit_ml)
         for cand in comp_cands:
             t0 = time.time()
             r = fit_candidate(cand, galaxies_mine, likelihoods, allocal, aifeyn,

@@ -4,12 +4,20 @@ from mpi4py import MPI
 import os, sys
 from prettytable import PrettyTable
 import csv
+import pandas as pd
 
 import esr.fitting.test_all as test_all
 
 comm = MPI.COMM_WORLD
 rank = comm.Get_rank()
 size = comm.Get_size()
+
+def _read_table(path):
+    """Whitespace-separated numeric file -> 2D float64 array (one row per line)."""
+    # round_trip: parse each number exactly as np.genfromtxt / float() would
+    return pd.read_csv(path, sep=r"\s+", header=None, dtype=np.float64,
+                       float_precision="round_trip").to_numpy()
+
 
 def _fmt_bounded(x, prec=2):
     """'%.{prec}f' for the common case, but falls back to scientific
@@ -78,8 +86,8 @@ def main(comp, likelihood, print_frequency=1000):
     num_galaxy_params = getattr(likelihood, "num_galaxy_params", 0)
     fit_ml = getattr(likelihood, "fit_ml", False)
 
-    data = np.genfromtxt(likelihood.out_dir + "/codelen_matches_comp"+str(comp)+".dat") # All
-    data = np.atleast_2d(data)
+    # pandas reader: same values as np.genfromtxt, much less memory.
+    data = _read_table(likelihood.out_dir + "/codelen_matches_comp"+str(comp)+".dat") # All
     negloglike = data[:,0]
     codelen = data[:,1]
     index = data[:,2]
@@ -92,7 +100,7 @@ def main(comp, likelihood, print_frequency=1000):
     time = data[:, -1]
     # print('neg', negloglike[Niter==24.00])
 
-    aifeyn = np.genfromtxt(aifeyn_file) # All
+    aifeyn = _read_table(aifeyn_file).ravel() # All
     codelen = np.atleast_1d(codelen)
     index = np.atleast_1d(index)
     aifeyn = np.atleast_1d(aifeyn)
@@ -130,7 +138,7 @@ def main(comp, likelihood, print_frequency=1000):
         Niter_i = Niter[index==xarr_proc[i]]
         time_i = time[index==xarr_proc[i]]
         m = (index==xarr_proc[i])
-        fcn_list_all_i = [fcn_list_all[j] for j in range(len(m)) if m[j]]
+        fcn_list_all_i = [fcn_list_all[j] for j in np.flatnonzero(m)]   # same list, without a Python pass over every row
         # print(fcn_list_all_i)
         params_i = params[index==xarr_proc[i], :]
         inc_i = inc_col[index==xarr_proc[i]]
@@ -138,6 +146,12 @@ def main(comp, likelihood, print_frequency=1000):
         f_i = f_col[index==xarr_proc[i]]
         DL = negloglike_i + codelen_i + aifeyn_i
         # print(DL)
+
+        # Unique functions with no row in all_equations: DL = NaN (left out of the ranking).
+        if len(DL) == 0:
+            DL_min[i] = np.nan
+            aifeyn_min[i] = np.nan
+            continue
 
         if np.sum(~np.isnan(DL))==0:
             DL_min[i] = np.nan

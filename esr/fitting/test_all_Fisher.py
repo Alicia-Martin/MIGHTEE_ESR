@@ -24,6 +24,9 @@ comm = MPI.COMM_WORLD
 rank = comm.Get_rank()
 size = comm.Get_size()
 
+# functions whose saved parameters do not give the saved -logL: (function, saved, recomputed)
+not_reproduced = []
+
 def galaxy_hessian_len(max_param, fit_ml):
     """Length of the saved galaxy-Hessian block per function: [fisher_inc, fisher_d,
     fisher_inc_d, cross_shape_inc (max_param), cross_shape_d (max_param)], followed
@@ -251,6 +254,10 @@ def convert_params(fcn_i, eq, integrated, theta_ML, likelihood, negloglike, max_
     )
     chi2_fcn = likelihood.get_wrapped_like(loss_template)
 
+    # Check: do the saved parameters reproduce the saved -logL? (only reported, see main)
+    nll_check = float(chi2_fcn(jnp.asarray(shape_fit_joint, dtype=jnp.float64), xvar, yvar, yerr_lo, yerr_hi))
+    if not abs(nll_check - negloglike) <= 0.5 + 1e-6 * abs(negloglike):
+        not_reproduced.append((fcn_i.strip(), float(negloglike), nll_check))
 
     if nparam ==0 :
         codelen = 0 + codelen_galaxy
@@ -449,6 +456,7 @@ def main(comp, likelihood, tmax=5, print_frequency=50, try_integration=False, ma
     if comp>=8:
         sys.setrecursionlimit(2000 + 500 * (comp - 8))
 
+    not_reproduced.clear()
     fcn_list_proc, data_start, data_end = test_all.get_functions(comp, likelihood)
     (
         negloglike, params_proc, Nconv_proc, Niter_proc, times_proc,
@@ -577,6 +585,18 @@ def main(comp, likelihood, tmax=5, print_frequency=50, try_integration=False, ma
         string = 'rm ' + likelihood.temp_dir + '/flagged_indefinite_comp'+str(comp)+'_*.dat'
         os.system(string)
 
+    comm.Barrier()
+
+    # Functions whose saved parameters do not give the saved -logL (e.g. too few digits saved):
+    # match.py would score them at a wrong point, so they have to be redone.
+    failed = comm.gather(list(not_reproduced), root=0)
+    if rank == 0:
+        failed = [x for part in failed for x in part]
+        with open(likelihood.out_dir + '/not_reproduced_comp' + str(comp) + '.dat', 'w') as f:
+            for fcn, saved, new in failed:
+                f.write(f'{fcn};{saved:.10g};{new:.10g}\n')
+        print(f'CHECK saved parameters, comp {comp}: {len(failed)} functions do not reproduce their -logL'
+              + (' -> not_reproduced_comp' + str(comp) + '.dat' if failed else ''), flush=True)
     comm.Barrier()
 
     return

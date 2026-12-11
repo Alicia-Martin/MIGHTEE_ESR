@@ -49,7 +49,25 @@ Further analysis:
 - `screen_global_local.py`, `nested_global_local.py`: global/local parameter scheme.
   The screen bounds how much sharing a subset of shape parameters across all galaxies
   could lower the population DL; the nested fit refits the promising candidates.
+- `screen_failed_fits.py`, `screen_rounding.py`: extra global/local candidates whose all-local
+  fits failed or were affected by parameter rounding; `nested_global_local_restarts.py`
+  re-fits candidates with restarts of both global and local parameters.
+- `compute_fn_priors.py`, `compare_fn_priors.py`, `summarize_fn_priors.py`: language-model
+  function priors (fnprior) and the rankings they give.
+- `make_mightee_best_library.py`, `verify_mightee_glamdring.sh`, `converge_best_functions.py`,
+  `compare_verify_galaxy.py`, `check_equivalent_forms.py`, `screen_reoptimisation.py`: re-run the
+  best functions with larger optimiser budgets and check convergence.
+- `final_ranking.py`, `build_mixed_ranking.py`: final all-local ranking and combined
+  all-local + global/local ranking per function prior.
+- `positivity_check.py`, `physical_all_local.py`, `apply_physical_all_local.py`: check that the
+  fitted densities are non-negative and finite at every radius, re-fit those that are not, and
+  rebuild the tables.
+- `check_saved_params.py`, `redo_rounding.py`: find and redo fits whose saved parameters do not
+  reproduce their -logL.
+- `mightee_masses.py`: halo masses (r200, M200) from the ESR functions, weighted by DL.
 - `plot_inc_vs_fml.py`: fitted M/L factor against fitted inclination, per galaxy.
+- `check_fml_convergence.py`, `ml_systematics_check.py`, `compare_drop_inner.py`,
+  `compare_equivalent_fits.py`, `det_vs_diag.py`, `plot_vbar_exceeds_vobs.py`: diagnostic checks.
 - `postprocess_mightee_glamdring.sh`: runs the combination and all plots for one run as
   a single cluster job.
 - `prepare_posterior_hmc_meta.py`, `run_posterior_hmc_single.py`,

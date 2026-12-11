@@ -122,7 +122,11 @@ def profile_sums(df, gal_subset, prof):
     return out
 
 
-def make_figure(esr, profs, save_base, einasto_comp=None, use_physical_scale=True):
+def make_figure(esr, profs, save_base, einasto_comp=None, use_physical_scale=True, from_comp=None):
+    # from_comp: draw only complexities >= from_comp (ESR points and standard
+    # profiles). Duplicates were already removed using every comp in esr_per_comp.
+    if from_comp is not None:
+        esr = {c: e for c, e in esr.items() if c >= from_comp}
     comps = np.array(sorted(esr))
     esr_DL = np.array([esr[c]["DL"] for c in comps])
     esr_nll = np.array([esr[c]["nll"] for c in comps])
@@ -131,7 +135,7 @@ def make_figure(esr, profs, save_base, einasto_comp=None, use_physical_scale=Tru
     for name in profs:
         comp = (PROFILE_STYLE[name][0] if use_physical_scale else COMP_RHOFALSE[name])
         comp = einasto_comp if name == "Einasto" else comp
-        if comp is not None:
+        if comp is not None and (from_comp is None or comp >= from_comp):
             placed[name] = comp
     DL0 = min([np.nanmin(esr_DL)] + [profs[n][0] for n in placed if np.isfinite(profs[n][0])])
     nll0 = min([np.nanmin(esr_nll)] + [profs[n][1] for n in placed])
@@ -194,6 +198,9 @@ def _parse_args():
                    "(same summed -logL) at a higher complexity.")
     p.add_argument("--dup-tol", type=float, default=0.05, help="Two functions are the same fit "
                    "if their summed -logL differ by at most this (default 0.05 nats).")
+    p.add_argument("--from-comp", type=int, default=None, help="Also save a second figure "
+                   "showing only complexities >= this (pareto_with_standard_profiles_from_comp{N}), "
+                   "easier to read than the full range.")
     return p.parse_args()
 
 
@@ -249,6 +256,11 @@ def main():
             where = f"at complexity {placed[n]}" if n in placed else "not drawn (no complexity)"
             print(f"  {n:18s}: DL {DL:9.2f}   -logL {nll:9.2f}   {where}")
         print(f"  Saved: {path} (+ .png)")
+        if args.from_comp is not None and any(c >= args.from_comp for c in esr):
+            path_from, _ = make_figure(
+                esr, profs, os.path.join(global_root, f"pareto_with_standard_profiles_from_comp{args.from_comp}"),
+                einasto_comp=args.einasto_comp, use_physical_scale=physical, from_comp=args.from_comp)
+            print(f"  Saved: {path_from} (+ .png)  [comps >= {args.from_comp}]")
 
 
 if __name__ == "__main__":

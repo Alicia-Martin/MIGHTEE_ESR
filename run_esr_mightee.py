@@ -28,38 +28,42 @@ def run_mightee_pipeline_for_galaxy(
     fn_library_dir=None,
     start_from="test_all",
     fit_ml=False,
+    stop_after="combine",
 ):
     """
-    Run (from `start_from` onwards, so a crash in a later stage can be resumed
-    without redoing the earlier ones):
+    Run, for a single MIGHTEE galaxy, the stages from `start_from` to
+    `stop_after` (inclusive):
       1) test_all
       2) test_all_Fisher
       3) match
       4) combine_DL
-
-    for a single MIGHTEE galaxy.
+    start_from resumes after a crash without redoing earlier stages; stop_after
+    lets a long run be split into separate jobs (e.g. fits+Fisher, then
+    match+combine) to fit within a cluster's time limit.
     """
 
     likelihood = MIGHTEELikelihood(data_file=data_file, name=galaxy_name, run_name=run_name, data_dir=os.getcwd(), fn_set=fn_set, use_physical_scale=use_physical_scale, fn_library_dir=fn_library_dir, fit_ml=fit_ml,)
 
-    stage = STAGES.index(start_from)
+    first, last = STAGES.index(start_from), STAGES.index(stop_after)
+    run = lambda name: first <= STAGES.index(name) <= last
 
-    if stage <= 0:
+    if run("test_all"):
         print(f"Running test_all for {galaxy_name} ...")
         test_all.main(comp, likelihood, tmax=60, try_integration=try_integration, log_opt=log_opt, method=method,)
 
-    if stage <= 1:
+    if run("fisher"):
         print(f"Running test_all_Fisher for {galaxy_name} ...")
         test_all_Fisher.main(comp, likelihood, tmax=5, try_integration=try_integration,)
 
-    if stage <= 2:
+    if run("match"):
         print(f"Running match for {galaxy_name} ...")
         match.main( comp, likelihood, tmax=5, try_integration=try_integration,)
 
-    print(f"Running combine_DL for {galaxy_name} ...")
-    combine_DL.main(comp, likelihood)
+    if run("combine"):
+        print(f"Running combine_DL for {galaxy_name} ...")
+        combine_DL.main(comp, likelihood)
 
-    print("Done.")
+    print(f"Done (stages {start_from} to {stop_after}).")
 
 def run_mightee_pipeline_all_galaxies(
     data_file,
@@ -169,11 +173,20 @@ def _parse_args():
     p.add_argument("--start-from", choices=STAGES, default="test_all",
                     help="Resume at this stage, reusing the earlier stages' output "
                          "files already in this galaxy/comp's output directory.")
+    p.add_argument("--opt-scale", type=float, default=None,
+                    help="Optimiser budget multiplier for test_all (default: $ESR_OPT_SCALE or 1, "
+                         "the production settings). E.g. 3 for the verify run of the top functions.")
+    p.add_argument("--stop-after", choices=STAGES, default="combine",
+                    help="Last stage to run (default: all). E.g. --stop-after fisher, then a "
+                         "second job with --start-from match.")
     return p.parse_args()
 
 
 if __name__ == "__main__":
     args = _parse_args()
+    if args.opt_scale is not None:
+        test_all.OPT_SCALE = args.opt_scale
+    print(f"optimiser budget: OPT_SCALE = {test_all.OPT_SCALE}", flush=True)
     rho_tag = "rhoTrue" if args.use_physical_scale else "rhoFalse"
     base_run_name = f"{args.run_name}_fml" if args.fit_ml else args.run_name
     run_name = f"{base_run_name}_{rho_tag}/{args.galaxy}/comp{args.comp}"
@@ -202,4 +215,5 @@ if __name__ == "__main__":
             fn_library_dir=args.fn_library_dir,
             start_from=args.start_from,
             fit_ml=args.fit_ml,
+            stop_after=args.stop_after,
         )

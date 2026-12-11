@@ -65,8 +65,17 @@ def max_param_total(comp, use_physical_scale):
     return max_param_shape + n_extra
 
 
-def combine_one_comp(comp, galaxies, data_dir, base_run_name, use_physical_scale, fn_dir,
-                     cache=None):
+def combine_one_comp(comp, galaxies, data_dir, base_run_name, use_physical_scale, fn_dir):
+    """Sum negloglike and codelen over `galaxies` for every row of all_equations."""
+    return combine_comp_subsets(comp, [galaxies], data_dir, base_run_name,
+                                use_physical_scale, fn_dir)[0]
+
+
+def combine_comp_subsets(comp, subsets, data_dir, base_run_name, use_physical_scale, fn_dir):
+    """Same as combine_one_comp for several galaxy lists at once (the full sample
+    and the min-points subsets). Each galaxy's codelen_matches file is read once
+    and added to the sums of every subset it belongs to, so memory does not grow
+    with the number of galaxies (at comp 10 each file has 4.4M rows)."""
     rho_tag = "rhoTrue" if use_physical_scale else "rhoFalse"
     unifn_file = os.path.join(fn_dir, f"compl_{comp}", f"unique_equations_{comp}.txt")
     allfn_file = os.path.join(fn_dir, f"compl_{comp}", f"all_equations_{comp}.txt")
@@ -76,66 +85,49 @@ def combine_one_comp(comp, galaxies, data_dir, base_run_name, use_physical_scale
         unique_fcn = f.read().splitlines()
     with open(allfn_file) as f:
         all_fcn = f.read().splitlines()
-    # aifeyn is per ALL_equations row (one value per variant, repeated across
-    # sign-combo variants of the same unique function) -- combine_DL.py itself
-    # indexes it with the same per-variant boolean mask it uses for
-    # negloglike/codelen, so it must be the same length/row-order as
-    # codelen_matches, not len(unique_fcn). Mirrored here, not re-derived.
+    # aifeyn has one value per row of all_equations (same order as codelen_matches),
+    # as in combine_DL.py.
     aifeyn = np.atleast_1d(np.genfromtxt(aifeyn_file))
 
     n_variants = len(all_fcn)
-    negloglike_sum = np.zeros(n_variants)
-    codelen_sum = np.zeros(n_variants)
-    index_ref = None
-    n_included = 0
-    missing_galaxies = []
-    mismatched_galaxies = []
+    results = [{
+        "unique_fcn": unique_fcn, "all_fcn": all_fcn, "aifeyn": aifeyn, "index_ref": None,
+        "negloglike_sum": np.zeros(n_variants), "codelen_sum": np.zeros(n_variants),
+        "n_included": 0, "n_total": len(gals), "missing_galaxies": [], "mismatched_galaxies": [],
+    } for gals in subsets]
+    members = [set(gals) for gals in subsets]
 
-    for galaxy in galaxies:
+    index_ref = None
+    for galaxy in dict.fromkeys(g for gals in subsets for g in gals):   # every galaxy once, in order
         out_dir = galaxy_out_dir(data_dir, base_run_name, rho_tag, galaxy, comp)
         matches_file = os.path.join(out_dir, f"codelen_matches_comp{comp}.dat")
-        if cache is not None and galaxy in cache:
-            data = cache[galaxy]
-        elif not os.path.exists(matches_file):
-            data = None
+        problem = None
+        if not os.path.exists(matches_file):
+            problem = "missing"
         else:
-            # Only columns 0:3 are used; caching just those lets the min-points
-            # subsets reuse this read instead of re-parsing every file.
-            data = np.atleast_2d(np.genfromtxt(matches_file))[:, :3]
-        if cache is not None:
-            cache[galaxy] = data
-        if data is None:
-            missing_galaxies.append(galaxy)
-            continue
+            # Only columns 0:3 (negloglike, codelen, unique-function index) are used.
+            data = pd.read_csv(matches_file, sep=r"\s+", header=None, usecols=[0, 1, 2],
+                               dtype=np.float64, float_precision="round_trip").to_numpy()
+            if data.shape[0] != n_variants:
+                problem = f"{data.shape[0]} rows, expected {n_variants}"
+            elif index_ref is None:
+                index_ref = data[:, 2].copy()
+            elif not np.array_equal(index_ref, data[:, 2]):
+                problem = "variant index order does not match other galaxies"
 
-        if data.shape[0] != n_variants:
-            mismatched_galaxies.append((galaxy, f"{data.shape[0]} rows, expected {n_variants}"))
-            continue
-
-        negloglike, codelen, index = data[:, 0], data[:, 1], data[:, 2]
-
-        if index_ref is None:
-            index_ref = index
-        elif not np.array_equal(index_ref, index):
-            mismatched_galaxies.append((galaxy, "variant index order does not match other galaxies"))
-            continue
-
-        negloglike_sum += negloglike
-        codelen_sum += codelen
-        n_included += 1
-
-    return {
-        "unique_fcn": unique_fcn,
-        "all_fcn": all_fcn,
-        "aifeyn": aifeyn,
-        "index_ref": index_ref,
-        "negloglike_sum": negloglike_sum,
-        "codelen_sum": codelen_sum,
-        "n_included": n_included,
-        "n_total": len(galaxies),
-        "missing_galaxies": missing_galaxies,
-        "mismatched_galaxies": mismatched_galaxies,
-    }
+        for res, mem in zip(results, members):
+            if galaxy not in mem:
+                continue
+            if problem == "missing":
+                res["missing_galaxies"].append(galaxy)
+            elif problem is not None:
+                res["mismatched_galaxies"].append((galaxy, problem))
+            else:
+                res["negloglike_sum"] += data[:, 0]
+                res["codelen_sum"] += data[:, 1]
+                res["n_included"] += 1
+                res["index_ref"] = index_ref
+    return results
 
 
 def find_best_variant_per_function(result):
@@ -162,20 +154,22 @@ def find_best_variant_per_function(result):
         # No galaxy had this comp -- nothing to rank.
         return fcn_min, DL_min, negloglike_min, codelen_min, aifeyn_min
 
-    for i in range(n_unique):
-        mask = index_ref == i
-        if not np.any(mask):
-            continue
-        DL_i = DL[mask]
-        if np.sum(~np.isnan(DL_i)) == 0:
-            continue
-        best_local = np.nanargmin(DL_i)
-        fcn_all_i = [all_fcn[j] for j in range(len(mask)) if mask[j]]
-        fcn_min[i] = fcn_all_i[best_local]
-        DL_min[i] = DL_i[best_local]
-        negloglike_min[i] = negloglike_sum[mask][best_local]
-        codelen_min[i] = codelen_sum[mask][best_local]
-        aifeyn_min[i] = aifeyn[mask][best_local]
+    # For each unique function i, pick the row (equivalent form) with the lowest
+    # DL among the rows whose index is i, skipping NaN rows; on a tie the
+    # earlier row wins, as np.nanargmin would. Done with one sort instead of a
+    # pass over all rows per function, which is too slow at comp >= 9.
+    idx = np.rint(index_ref).astype(np.int64)
+    rows = np.where(~np.isnan(DL) & (idx >= 0) & (idx < n_unique))[0]
+    order = rows[np.lexsort((rows, DL[rows], idx[rows]))]
+    first = np.ones(len(order), dtype=bool)
+    first[1:] = idx[order][1:] != idx[order][:-1]
+    for j in order[first]:
+        i = idx[j]
+        fcn_min[i] = all_fcn[j]
+        DL_min[i] = DL[j]
+        negloglike_min[i] = negloglike_sum[j]
+        codelen_min[i] = codelen_sum[j]
+        aifeyn_min[i] = aifeyn[j]
 
     return fcn_min, DL_min, negloglike_min, codelen_min, aifeyn_min
 
@@ -193,15 +187,21 @@ def write_report(comp, result, fcn_min, DL_min, negloglike_min, codelen_min, aif
     ptab = PrettyTable()
     ptab.field_names = ["Rank", "Function", "DL (summed)", "-logL (summed)", "Codelen (summed)", "AIFeyn"]
 
+    # The .dat keeps every function (it is the input of the across-comp ranking
+    # and the plots). The pretty table drops duplicates: a function whose summed
+    # -logL equals, to 0.01, that of a function already listed (lower DL).
+    seen_nll = set()
     dat_path = os.path.join(out_dir, f"global_final_{comp}.dat")
     with open(dat_path, "w", newline="") as f:
         writer = csv.writer(f, delimiter=";")
         for rank, i in enumerate(idx_sorted):
             row = [rank, fcn_min[i], DL_min[i], negloglike_min[i], codelen_min[i], aifeyn_min[i]]
             writer.writerow(row)
-            if rank < 200:
-                ptab.add_row([rank, fcn_min[i], f"{DL_min[i]:.2f}", f"{negloglike_min[i]:.2f}",
+            key = round(negloglike_min[i], 2)
+            if len(seen_nll) < 200 and key not in seen_nll:
+                ptab.add_row([len(seen_nll), fcn_min[i], f"{DL_min[i]:.2f}", f"{negloglike_min[i]:.2f}",
                               f"{codelen_min[i]:.2f}", f"{aifeyn_min[i]:.2e}"])
+                seen_nll.add(key)
 
     if verbose:
         print(ptab)
@@ -265,10 +265,9 @@ if __name__ == "__main__":
     comps = [int(c) for c in args.comps.split(",")]
     for comp in comps:
         print(f"\n=== comp={comp} ===")
-        cache = {}
-        for min_points, gal_subset in subsets:
-            result = combine_one_comp(comp, gal_subset, args.data_dir, args.run_name,
-                                       args.use_physical_scale, fn_dir, cache=cache)
+        results = combine_comp_subsets(comp, [g for _, g in subsets], args.data_dir, args.run_name,
+                                       args.use_physical_scale, fn_dir)
+        for (min_points, gal_subset), result in zip(subsets, results):
             fcn_min, DL_min, negloglike_min, codelen_min, aifeyn_min = find_best_variant_per_function(result)
             write_report(comp, result, fcn_min, DL_min, negloglike_min, codelen_min, aifeyn_min,
                          args.data_dir, args.run_name, rho_tag, min_points,

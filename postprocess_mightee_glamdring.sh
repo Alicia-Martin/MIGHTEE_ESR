@@ -8,6 +8,7 @@ RUN_NAME="${RUN_NAME:-mightee_fml}"     # mightee_fml = run with the M/L factor 
 COMPS="${COMPS:-1,2,3,4,5,6,7,8}"
 RHO_TAG="${RHO_TAG:-rhoTrue}"            # rhoTrue or rhoFalse
 N_TOP="${N_TOP:-3}"
+PARETO_FROM_COMP="${PARETO_FROM_COMP:-4}"  # 2nd Pareto plot with only comps >= this
 SKIP_PROFILES="${SKIP_PROFILES:-0}"     # 1 = standard_profiles_fit csv already exists, don't refit
 SKIP_COMBINE="${SKIP_COMBINE:-0}"       # 1 = combine_all_galaxies / combine_across_comp_global already done
 : "${ESR_FUNCTION_LIBRARY_DIR:?set ESR_FUNCTION_LIBRARY_DIR=/path/to/function_library/core_maths}"
@@ -46,7 +47,8 @@ if [ "$SKIP_COMBINE" != "1" ]; then
     step "combine across comps" "$PY" combine_across_comp_global.py --comps "$COMPS" --run-name "$RUN_NAME" $SCALE
 fi
 # 4. Pareto plot
-step "pareto" "$PY" pareto_plot_mightee.py --comps "$COMPS" --rho-tag "$RHO_TAG" --run-name "$RUN_NAME"
+step "pareto" "$PY" pareto_plot_mightee.py --comps "$COMPS" --rho-tag "$RHO_TAG" --run-name "$RUN_NAME" \
+    --from-comp "$PARETO_FROM_COMP"
 # 5. de-duplicated table + top-N curves pdf + params pdf (Inc, D, rho0, rs, shape params)
 step "summary + plots" "$PY" summarize_global_top.py --rho-tag "$RHO_TAG" --run-name "$RUN_NAME" \
     --comps "$COMPS" --n-top "$N_TOP"
