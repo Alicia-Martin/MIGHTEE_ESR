@@ -59,6 +59,8 @@ Further analysis:
   best functions with larger optimiser budgets and check convergence.
 - `final_ranking.py`, `build_mixed_ranking.py`: final all-local ranking and combined
   all-local + global/local ranking per function prior.
+- `dedup.py`: duplicate rule shared by the ranking scripts (same summed -logL and same per-galaxy
+  fingerprint = the same fit).
 - `positivity_check.py`, `physical_all_local.py`, `apply_physical_all_local.py`: check that the
   fitted densities are non-negative and finite at every radius, re-fit those that are not, and
   rebuild the tables.

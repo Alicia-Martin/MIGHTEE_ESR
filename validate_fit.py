@@ -389,7 +389,7 @@ def _compute_production_codelen(fcn_string, eq_numpy, integrated, theta_ML_padde
     codelen, negloglike_final, p_final, Delta_capped = match.compute_function_codelen(
         fcn_string, p, fish_mat,
         shape_idx, extra_idx_ext, active_idx_ext, pad_idx,
-        fop, negloglike_here, number_points=10**3,
+        fop, negloglike_here, number_points=10**3, prior_idx=galaxy_idx, prior_sigma=likelihood.prior_sigma,
     )
     DL = negloglike_final + codelen if np.isfinite(codelen) else np.nan
     if verbose:

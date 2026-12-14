@@ -15,19 +15,21 @@ for _v in ["OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"]:
     os.environ.setdefault(_v, "1")
 os.environ.setdefault("XLA_FLAGS", "--xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1")
 import numpy as np
+import sympy
 import jax, jax.numpy as jnp
 from mpi4py import MPI
 from scipy.optimize import minimize
 import esr.fitting.match as match
 from esr.fitting.dm_likelihood import MIGHTEELikelihood
 from combine_all_galaxies import galaxy_out_dir, max_param_total, resolve_fn_dir
+from dedup import galaxy_weight
 from nested_global_local import load_candidates
 from screen_global_local import load_allfcn_and_aifeyn
 
 rank, size = MPI.COMM_WORLD.Get_rank(), MPI.COMM_WORLD.Get_size()
 FIELDS = ["comp", "row", "function", "global_idx", "global_values", "DL_mixed", "DL_local", "DL_optimistic",
           "negloglike_sum", "codelen_local", "codelen_global", "aifeyn", "outer_evals", "outer_converged",
-          "global_floored", "global_integral_fallback", "seconds", "starts"]
+          "global_floored", "global_integral_fallback", "seconds", "starts", "negloglike_fp"]
 BADGAL = 1e4   # -logL of a galaxy with no valid point, so that the search can still move
 # --physical: rho(r) = rho0 f(r/rs) must be >= 0 and must not blow up at ANY radius, not only on the data grid.
 # The enclosed mass and the physical rule are in esr/fitting/mass_integral.py, shared with the per-galaxy fitter.
@@ -38,6 +40,7 @@ class Data:
     """all galaxies, padded and grouped by the size of their radial grid"""
     def __init__(self, LK):
         self.LK = LK
+        self.w = np.array([galaxy_weight(k.name) for k in LK])   # duplicate-rule fingerprint (dedup.py)
         for k in LK:
             k.run_sympify("1/(x**2 + x)", try_integration=False)   # builds extended_R
         ln = lambda k, v, m, s, hi: float(k._neg_log_truncated_gaussian(v, m, s, 0.0, hi))
@@ -86,6 +89,7 @@ class Candidate:
         self.nz = 5 + len(self.lidx)
         self.rng = np.random.default_rng(seed)
         fn, G = match.make_lambdified_eq(eq, n), lk.G
+        fn_alt = None if lk.eq_diff_alt is None else match.make_lambdified_eq(sympy.together(eq), n)   # see dm_likelihood.check_density
         gpos, lpos = {j: i for i, j in enumerate(self.gidx)}, {j: i for i, j in enumerate(self.lidx)}
 
         def shape(z, g):
@@ -93,24 +97,34 @@ class Candidate:
 
         xg = jnp.asarray(XG)
 
-        def phys(a):   # f >= 0, defined and no pole / blow-up for every x > 0
-            return physical(jnp.broadcast_to(jnp.asarray(fn(xg, *a), float), xg.shape))
+        def phys(a, form):   # f >= 0, defined and no pole for every x > 0
+            return physical(jnp.broadcast_to(jnp.asarray(form(xg, *a), float), xg.shape))
 
         def dm1(a, rs, d, dat):   # v_DM^2 for rho0 = 1 (inf if the mass diverges or is not resolved), f on the grid
             r = dat["R"] * d
             f = jnp.broadcast_to(jnp.asarray(fn(r / rs, *a), float), r.shape)
-            return G * enclosed_mass(f, dat["W"], dat["W2"], r) / (dat["Ro"] * d), f
+            fa = None if fn_alt is None else jnp.broadcast_to(jnp.asarray(fn_alt(r / rs, *a), float), r.shape)
+            m = enclosed_mass(lambda rr: fn(rr / rs, *a), dat["W"], dat["W2"], r,
+                              None if fn_alt is None else (lambda rr: fn_alt(rr / rs, *a)))
+            return G * m / (dat["Ro"] * d), f, fa
 
         def resid(a, rho0, rs, inc, d, fm, dat):
-            dm, f = dm1(a, rs, d, dat)
+            dm, f, fa = dm1(a, rs, d, dat)
             v2 = d * (dat["vb2"] + (fm - 1) * dat["vs2"]) + rho0 * dm
             vp = jnp.sqrt(jnp.maximum(v2, 1e-12)) * jnp.sin(jnp.deg2rad(inc))
             r = jnp.where(dat["mask"] > 0, (dat["v"] - vp) / jnp.where(vp >= dat["v"], dat["hi"], dat["lo"]), 0.0)
             pr = jnp.array([(inc - dat["inc"]) / dat["ei"], (d - 1) / dat["ed"], (fm - 1) / dat["sf"]])
-            ok = (jnp.all(jnp.isfinite(f) & (f >= 0)) & jnp.all(jnp.isfinite(rho0 * dm)) & (rho0 > 0) & (rs > 0) & (inc >= 0) & (inc <= 90)
+            ok = (jnp.all(jnp.isfinite(rho0 * dm)) & (rho0 > 0) & (rs > 0) & (inc >= 0) & (inc <= 90)
                   & (d > 0) & (fm >= 0))
-            if physical and self.lidx:          # local shape parameters: checked for every galaxy, inside the fit
-                ok = ok & phys(a)
+            # as dm_likelihood.check_density: the written form OR the combined form (sympy.together) passes, each
+            # finite and >= 0 on the grid and (local shape parameters, checked for every galaxy) physical
+            def ok_form(fv, form):
+                o = jnp.all(jnp.isfinite(fv) & (fv >= 0))
+                return o & phys(a, form) if (physical and self.lidx) else o
+            okf = ok_form(f, fn)
+            if fn_alt is not None:
+                okf = okf | ok_form(fa, fn_alt)
+            ok = ok & okf
             return jnp.concatenate([r, pr]), ok
 
         def rz(z, g, dat):
@@ -144,7 +158,7 @@ class Candidate:
             return z, c
 
         def fill(z, g, dat):   # ln rho0 -> the amplitude that matches the data, times the random factor already in z[0]
-            dm, _ = dm1(shape(z, g), jnp.exp(z[1]), 1.0, dat)
+            dm, _, _ = dm1(shape(z, g), jnp.exp(z[1]), 1.0, dat)
             t = jnp.maximum(dat["v"]**2 / dat["sc"]**2 - dat["vb2"], 0.1 * dat["v"]**2)
             return z.at[0].add(jnp.sum(jnp.where(dat["mask"] > 0, jnp.log(t) - jnp.log(dm), 0.0)) / jnp.sum(dat["mask"]))
 
@@ -160,7 +174,9 @@ class Candidate:
 
         self.nll_theta, self.nll_unit, self.dm1 = nll_theta, nll_unit, dm1
         # all shape parameters global: the condition depends on g only, checked once per g in total()/quick()
-        self.phys_g = jax.jit(lambda g: phys([g[gpos[j]] for j in range(n)])) if physical and not self.lidx else None
+        def phys_either(a):
+            return phys(a, fn) | phys(a, fn_alt) if fn_alt is not None else phys(a, fn)
+        self.phys_g = jax.jit(lambda g: phys_either([g[gpos[j]] for j in range(n)])) if physical and not self.lidx else None
         self.lm = jax.jit(jax.vmap(jax.vmap(lm, (0, None, None, None)), (0, None, 0, None)), static_argnums=3)
         self.fill = jax.jit(jax.vmap(jax.vmap(fill, (0, None, None)), (0, None, 0)))
         self.nll_b = jax.jit(jax.vmap(nll_theta))
@@ -218,14 +234,14 @@ class Candidate:
         return th
 
     def price(self, g, Z):
-        """nll, local codelen, global codelen, floored, integral fallback -- rules of nested_global_local.py"""
+        """nll, local codelen, global codelen, floored, integral fallback, fingerprint sum_g w_g nll_g (dedup.py)"""
         n, th = self.n, self.theta(g, Z)
         rr = th[:, n:n + 2].copy()
         tu = th.copy()
         tu[:, n:n + 2] = 1.0
         extra = np.arange(n, n + 5)
         local = np.r_[np.array(self.lidx, int), extra]
-        nll = cl = 0.0
+        nll = cl = fpv = 0.0
         fg, pf = np.zeros(len(self.gidx)), th.copy()
         dats = {}
         for ii, dat in self.data.buckets:
@@ -235,13 +251,16 @@ class Candidate:
                 try:
                     c, l, p, _ = match.compute_function_codelen(
                         self.fcn, tu[i], H[b], np.array(self.lidx, int), extra, local, np.array([], int),
-                        lambda q, di=di, ri=jnp.asarray(rr[i]): self.nll_unit(jnp.asarray(q, float), ri, di), float(v[b]), number_points=10**3)
+                        lambda q, di=di, ri=jnp.asarray(rr[i]): self.nll_unit(jnp.asarray(q, float), ri, di), float(v[b]), number_points=10**3,
+                        prior_idx=extra[2:],   # Inc, D, f: real priors
+                        prior_sigma=[float(di["ei"]), float(di["ed"] * di["D"]), float(di["sf"])])
                     p = np.array(p, float)
                     p[n:n + 2] *= rr[i]
                 except (OverflowError, FloatingPointError, ValueError) as err:
                     print(f"codelen failed for {self.fcn}: {err}", flush=True)
                     c, l, p = np.inf, np.inf, th[i]
                 cl, nll, pf[i] = cl + c, nll + l, p
+                fpv += self.data.w[i] * l
                 fg = fg + np.diag(H[b])[self.gidx]
         Sigma = np.full(len(g), np.inf)
         ok = np.isfinite(fg) & (fg > 0)
@@ -269,7 +288,7 @@ class Candidate:
                 gcl += math.log(2)
             else:
                 gcl += math.log(2) + math.log(abs(gj) / Delta[j])
-        return nll, cl, gcl, floored, integral
+        return nll, cl, gcl, floored, integral, fpv
 
 
 def fit(cand, data, allocal, previous, a):
@@ -356,10 +375,11 @@ def fit(cand, data, allocal, previous, a):
             if np.isfinite(sum(pr[:3])):
                 priced.append((sum(pr[:3]), r, pr))
     if priced:
-        _, (v, nm_, g, Z, ok, conv), (nll, cl, gcl, fl, integ) = min(priced, key=lambda t: t[0])
+        _, (v, nm_, g, Z, ok, conv), (nll, cl, gcl, fl, integ, fpv) = min(priced, key=lambda t: t[0])
     else:
-        (v, nm_, g, Z, ok, conv), (nll, cl, gcl, fl, integ) = runs[0], (np.inf, np.inf, np.inf, [], False)
+        (v, nm_, g, Z, ok, conv), (nll, cl, gcl, fl, integ, fpv) = runs[0], (np.inf, np.inf, np.inf, [], False, np.nan)
     return dict(global_values=g, negloglike_sum=nll, codelen_local=cl, codelen_global=gcl, floored=fl, integral=integ,
+                negloglike_fp=fpv,
                 evals=evals[0], converged=conv, seconds=round(time.time() - t0, 1),
                 starts="|".join(f"{r[1]}:{r[0]:.2f}" for r in runs))
 
@@ -470,7 +490,7 @@ def main():
             w.writerow([k[0], k[1], c["function"], ",".join(map(str, k[2])), ",".join(f"{v:.17g}" for v in r["global_values"]),
                         f"{dl:.4f}", f"{c['DL_local']:.4f}", f"{c['DL_optimistic']:.4f}", f"{r['negloglike_sum']:.4f}",
                         f"{r['codelen_local']:.4f}", f"{r['codelen_global']:.4f}", f"{af:.4f}", r["evals"], r["converged"],
-                        ",".join(map(str, r["floored"])), r["integral"], r["seconds"], r["starts"]])
+                        ",".join(map(str, r["floored"])), r["integral"], r["seconds"], r["starts"], f"{r['negloglike_fp']:.6f}"])
         print(f"comp={k[0]} row={k[1]} {c['function']} global={list(k[2])} -> g={[float(f'{v:.5g}') for v in r['global_values']]}  "
               f"DL_mixed={dl:.2f}  -logL={r['negloglike_sum']:.2f}  [{r['starts']}]  {r['seconds']}s", flush=True)
         jax.clear_caches()

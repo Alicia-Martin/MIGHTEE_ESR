@@ -14,6 +14,7 @@ import numpy as np
 from prettytable import PrettyTable
 from combine_all_galaxies import DATA_FILE, galaxy_subsets
 from positivity_check import load_fits, load_refits, make_f, source_of, verdict
+from dedup import dedup, fp_of, galaxy_weight
 
 
 def main():
@@ -61,6 +62,7 @@ def main():
         for r in rows:
             fcn, comp = r[1].strip(), int(r[2])
             dl, nll, cl, status = float(r[3]), float(r[4]), float(r[5]), (r[7] if len(r) > 7 else "")
+            fp = fp_of(r, 8)
             ref = by_fn.get((comp, fcn))
             if ref:
                 n, f = make_f(fcn)
@@ -83,6 +85,7 @@ def main():
                         break
                     dl += new_nll + new_cl - own["nll"] - own["codelen"]
                     nll += new_nll - own["nll"]
+                    fp += galaxy_weight(g) * (new_nll - own["nll"])
                     cl += new_cl - own["codelen"]
                     k_used += 1
                 if lost:
@@ -93,19 +96,15 @@ def main():
                     status = f"{status} +refit {k_used}"
                 if gain > 0:
                     gains.append((gain, comp, fcn))
-            out.append(dict(function=fcn, comp=comp, DL=dl, negloglike=nll, codelen=cl, prior=float(r[6]), status=status))
-        best = {}
-        for r in out:
-            key = round(r["negloglike"], 2)
-            if key not in best or r["DL"] < best[key]["DL"]:
-                best[key] = r
-        ranked = sorted(best.values(), key=lambda r: r["DL"])
+            out.append(dict(function=fcn, comp=comp, DL=dl, negloglike=nll, codelen=cl, prior=float(r[6]), status=status,
+                            fp=fp))
+        ranked = dedup(out)   # same -logL in every galaxy (dedup.py)
         tag = f"{a.suffix}_physical"
         pt = PrettyTable(["Rank", "Function", "Comp", "DL", "dDL", "-logL", "Codelen", "Prior", "Status"])
         with open(os.path.join(d, f"global_final_all_comps{tag}.dat"), "w", newline="") as fo:
             w = csv.writer(fo, delimiter=";")
             for i, r in enumerate(ranked):
-                w.writerow([i, r["function"], r["comp"], r["DL"], r["negloglike"], r["codelen"], r["prior"], r["status"]])
+                w.writerow([i, r["function"], r["comp"], r["DL"], r["negloglike"], r["codelen"], r["prior"], r["status"], r["fp"]])
                 if i < a.top_n:
                     pt.add_row([i, r["function"], r["comp"], f"{r['DL']:.2f}", f"{r['DL'] - ranked[0]['DL']:.2f}",
                                 f"{r['negloglike']:.2f}", f"{r['codelen']:.2f}", f"{r['prior']:.2f}", r["status"]])

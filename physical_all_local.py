@@ -51,7 +51,8 @@ def per_galaxy_price(c, Z):
                 cl, l, p, _ = match.compute_function_codelen(
                     c.fcn, tu[i], H[b], np.array(c.lidx, int), extra, local, np.array([], int),
                     lambda q, di=di, ri=jnp.asarray(rr[i]): c.nll_unit(jnp.asarray(q, float), ri, di), float(v[b]),
-                    number_points=10**3)
+                    number_points=10**3, prior_idx=extra[2:],   # Inc, D, f: real priors
+                    prior_sigma=[float(di["ei"]), float(di["ed"] * di["D"]), float(di["sf"])])
                 p = np.array(p, float)
                 p[n:n + 2] *= rr[i]
             except (OverflowError, FloatingPointError, ValueError) as err:

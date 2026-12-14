@@ -94,6 +94,7 @@ class MIGHTEELikelihood(Likelihood):
         ).value
 
         self.use_physical_scale = use_physical_scale
+        self.name = name
 
         self.galaxy_data = self._load_galaxy_data(data_file, name)
 
@@ -128,6 +129,8 @@ class MIGHTEELikelihood(Likelihood):
             self.v_star = jnp.array(self.galaxy_data["Vstar"], dtype=jnp.float64)
             self.sigma_frac_ml = self._load_sigma_frac_ml(data_file, name)
             self.num_galaxy_params = 3
+        # prior widths of the galaxy parameters, in their order (codelen floor, match.codelen_from_vector)
+        self.prior_sigma = [self.e_inc, self.e_d] + ([self.sigma_frac_ml] if fit_ml else [])
 
         super().__init__(data_file, run_name, data_dir=data_dir, fn_set=fn_set)
         self.fn_dir = fn_library_dir or os.environ.get(
@@ -166,14 +169,21 @@ class MIGHTEELikelihood(Likelihood):
         e_d = (PECULIAR_VELOCITY_KMS / (_C_KMS * z)) * distance_true
         R_kpc = galaxy["Radius_arcsec"].to_numpy() * ARCSEC_TO_RAD * distance_true
 
+        # The catalogue's baryon velocities belong to its own distance D_cat = Radius_kpc / Radius_arcsec
+        # (v_rel/H0 with the relativistic Doppler velocity, H0 = 70), not D_A. v_bar^2 scales as D, so move them
+        # to distance_true: v^2 -> v^2 * distance_true / D_cat (stars and their errors alike).
+        d_cat = float(np.median(galaxy["Radius_kpc"].to_numpy() / (galaxy["Radius_arcsec"].to_numpy() * ARCSEC_TO_RAD)))
+        sv = np.sqrt(distance_true / d_cat)
+
         return {
             "R": R_kpc,
             "Vobs": galaxy["v_circ"].to_numpy(),
             "e_Vobs_lo": galaxy["v_rot_err_lo"].to_numpy(),
             "e_Vobs_hi": galaxy["v_rot_err_hi"].to_numpy(),
-            "Vbar": galaxy["v_bar_total"].to_numpy(),
-            "e_Vbar": galaxy["v_bar_total_err"].to_numpy(),
-            "Vstar": galaxy["v_stars"].to_numpy() if "v_stars" in galaxy.columns else None,
+            "Vbar": galaxy["v_bar_total"].to_numpy() * sv,
+            "e_Vbar": galaxy["v_bar_total_err"].to_numpy() * sv,
+            "Vstar": galaxy["v_stars"].to_numpy() * sv if "v_stars" in galaxy.columns else None,
+            "distance_catalogue": d_cat,
             "z": z,
             "inc_true": inc_true,
             "e_inc": e_inc,
@@ -545,6 +555,12 @@ class MIGHTEELikelihood(Likelihood):
 
         # Density function for positivity checks
         self.eq_diff = self.get_diff(fcn_i, eq, self.nparam_shape)
+        try:   # combined form for the physical check (see check_density)
+            with time_limit(tmax):
+                eq_alt = sympy.together(eq)
+        except Exception:
+            eq_alt = eq
+        self.eq_diff_alt = None if eq_alt == eq else self.get_diff(fcn_i, eq_alt, self.nparam_shape)
 
         integrated = False
 
@@ -715,9 +731,10 @@ class MIGHTEELikelihood(Likelihood):
                 # Integrated for rho0 = 1 and multiplied afterwards (rho0 can be ~1e160).
                 rg, W, W2, _ = self._mass_grid_for(x)
                 r_dense = rg if D is None else rg * (D / self.distance_true)
-                f_dense = eq_numpy(r_dense / rs_safe) if nshape == 0 else eq_numpy(r_dense / rs_safe, *shape_params)
-                f_dense = jnp.broadcast_to(jnp.asarray(f_dense, dtype=jnp.float64), r_dense.shape)
-                mass = rho0 * mi.enclosed_mass(f_dense, W, W2, r_dense)
+                alt = getattr(self, "eq_diff_alt", None)   # combined form of the same function (run_sympify)
+                fn = lambda rr: eq_numpy(rr / rs_safe, *shape_params)
+                fn_alt = None if alt is None else (lambda rr: alt(rr / rs_safe, *shape_params))
+                mass = rho0 * mi.enclosed_mass(fn, W, W2, r_dense, fn_alt)
 
             mass = jnp.where(valid_scale, mass, jnp.inf)
 
@@ -732,9 +749,9 @@ class MIGHTEELikelihood(Likelihood):
             else:
                 rg, W, W2, _ = self._mass_grid_for(x)
                 r_dense = rg if D is None else rg * (D / self.distance_true)
-                rho_dense = eq_numpy(r_dense) if len(a) == 0 else eq_numpy(r_dense, *a)
-                rho_dense = jnp.broadcast_to(jnp.asarray(rho_dense, dtype=jnp.float64), r_dense.shape)
-                mass = mi.enclosed_mass(rho_dense, W, W2, r_dense)
+                alt = getattr(self, "eq_diff_alt", None)
+                mass = mi.enclosed_mass(lambda rr: eq_numpy(rr, *a), W, W2, r_dense,
+                                        None if alt is None else (lambda rr: alt(rr, *a)))
 
         dm_term = jnp.where(r_obs_safe > 0, self.G * mass / r_obs_safe, 0.0)
 
@@ -851,34 +868,27 @@ class MIGHTEELikelihood(Likelihood):
         def check_density(params, eq_diff, r):
             r = jnp.asarray(r, dtype=jnp.float64)
             params = jnp.atleast_1d(params)
-
             if self.use_physical_scale:
                 nshape = self.nparam_shape
-                shape_params = params[:nshape]
-                rho0 = params[nshape]
-                rs = params[nshape + 1]
-
-                valid_scale = (
-                    jnp.isfinite(rho0) &
-                    jnp.isfinite(rs) &
-                    (rho0 > 0) &
-                    (rs > 0)
-                )
-
+                shape_params, rho0, rs = params[:nshape], params[nshape], params[nshape + 1]
+                valid_scale = jnp.isfinite(rho0) & jnp.isfinite(rs) & (rho0 > 0) & (rs > 0)
                 u = r / jnp.where(rs > 0, rs, 1.0)
-                f = eq_diff(u) if nshape == 0 else eq_diff(u, *shape_params)
-                f = jnp.asarray(f, dtype=jnp.float64)
-                fx = eq_diff(xg) if nshape == 0 else eq_diff(xg, *shape_params)
-                ok = (valid_scale & jnp.all(jnp.isfinite(f) & (f >= 0))
-                      & mi.physical(jnp.broadcast_to(jnp.asarray(fx, dtype=jnp.float64), xg.shape)))
-
             else:
-                rho = eq_diff(r) if len(params) == 0 else eq_diff(r, *params)
-                rho = jnp.asarray(rho, dtype=jnp.float64)
-                fx = eq_diff(xg) if len(params) == 0 else eq_diff(xg, *params)
-                ok = (jnp.all(jnp.isfinite(rho) & (rho >= 0))
-                      & mi.physical(jnp.broadcast_to(jnp.asarray(fx, dtype=jnp.float64), xg.shape)))
+                shape_params, valid_scale, u = params, True, r
 
+            def ok_form(fn):
+                f = jnp.asarray(fn(u, *shape_params), dtype=jnp.float64)
+                fx = jnp.broadcast_to(jnp.asarray(fn(xg, *shape_params), dtype=jnp.float64), xg.shape)
+                return jnp.all(jnp.isfinite(f) & (f >= 0)) & mi.physical(fx)
+
+            # physical if the function as written OR its combined form (sympy.together) passes: rounding
+            # (e.g. -1/(x + 1) + 1/x = -4.6e-41 where x + 1 == x) fails only one of them, a real negative
+            # value or pole fails both. The combined form is evaluated only if the written one fails (lax.cond).
+            ok = ok_form(eq_diff)
+            alt = getattr(self, "eq_diff_alt", None)
+            if alt is not None:
+                ok = jax.lax.cond(ok, lambda: jnp.array(True), lambda: ok_form(alt))
+            ok = valid_scale & ok
             return jnp.where(ok, 0.0, jnp.inf)
 
         def f_loss(a, xvar, yvar, yerr_lo, yerr_hi=None):

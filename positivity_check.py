@@ -17,10 +17,10 @@ physical_all_local.py) and, with --all-pairs, refit_pairs<suffix>.csv (every gal
 import argparse, csv, glob, itertools, os, re
 import numpy as np
 import sympy as sp
+from esr.generation.simplifier import time_limit
 from combine_all_galaxies import DATA_FILE, galaxy_out_dir, galaxy_subsets, max_param_total
 
-X = np.logspace(-8, 30, 3801)
-JUMP = 5.0
+from esr.fitting.mass_integral import XG as X, JUMP, spikes, refined_pole
 BAD_FIELDS = ["comp", "function", "galaxy", "source", "verdict", "first_bad_x"]
 
 
@@ -33,10 +33,26 @@ def make_f(fcn):
     n = nparam(fcn)
     x, a = sp.Symbol("x", positive=True), sp.symbols(f"a0:{max(n, 1)}", real=True)
     loc = {"x": x, "Abs": sp.Abs, "pow": sp.Pow, **{f"a{i}": a[i] for i in range(n)}}
-    return n, sp.lambdify([x, *a[:n]], sp.sympify(fcn, locals=loc), "numpy")
+    eq = sp.sympify(fcn, locals=loc)
+    f = sp.lambdify([x, *a[:n]], eq, "numpy")
+    try:   # combined form: a function is physical if either form passes (rounding fails only one, see verdict)
+        with time_limit(5):
+            alt = sp.together(eq)
+        if alt != eq:
+            f.alt = sp.lambdify([x, *a[:n]], alt, "numpy")
+    except Exception:
+        pass
+    return n, f
 
 
 def verdict(f, p):
+    v = verdict_one(f, p)
+    if v[0] != "OK" and getattr(f, "alt", None) is not None and verdict_one(f.alt, p)[0] == "OK":
+        return "OK", np.nan
+    return v
+
+
+def verdict_one(f, p):
     with np.errstate(all="ignore"):
         v = np.broadcast_to(np.asarray(f(X, *p), float), X.shape)
     if np.any(v < 0):
@@ -44,11 +60,12 @@ def verdict(f, p):
     if np.any(np.isnan(v)):
         return "NAN", float(X[np.argmax(np.isnan(v))])
     with np.errstate(all="ignore"):
-        # rises by > e^JUMP in one grid step (2.3% in x): pole or blow-up. A step starting from an exact 0 is not
-        # counted: rounding (e.g. 1/x - 1/(x+1) at x > 7e15) gives 0 then 2e-32, an infinite log step.
-        up = (np.diff(np.log(v)) > JUMP) & (v[:-1] > 0)
+        up = spikes(v, np)   # pole on a grid point or overflow (same rule as the fits, mass_integral.physical)
+        between = (not np.any(up)) and bool(refined_pole(v, lambda x: f(x, *p), np))
     if np.any(up):
-        return "BLOWS_UP", float(X[1:][np.argmax(up)])
+        return "BLOWS_UP", float(X[np.argmax(up)])
+    if between:
+        return "BLOWS_UP", np.nan
     return "OK", np.nan
 
 

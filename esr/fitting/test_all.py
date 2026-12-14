@@ -267,6 +267,7 @@ def galaxy_params_polish(likelihood, eq_numpy, integrated, active_params, f_seed
     loss_eval_priors = likelihood.get_loss(
         eq_numpy, integrated, value="evaluate", include_priors=True
     )
+    likelihood._last_loss_priors = (eq_numpy, integrated, loss_eval_priors)   # reused by the reproducibility check
 
     def obj(a):
         val = float(loss_eval_priors(
@@ -365,6 +366,12 @@ def check_fit_plausibility(likelihood, eq_numpy, integrated, model_params, inc_f
         d_sigma = abs(d_fit - likelihood.distance_true) / e_d
         if d_sigma > d_sigma_threshold:
             reasons.append(f"D {d_sigma:.1f} sigma from catalog")
+
+    # a parameter driven to the smallest floats: the optimum is set by the float range, not the data (not converged)
+    mp = np.abs(np.asarray(model_params, dtype=float))
+    tiny = mp[(mp > 0) & (mp < 1e-300)]
+    if tiny.size:
+        reasons.append(f"parameter at the float floor (|a| = {tiny.min():.1e})")
 
     return "; ".join(reasons)
 
@@ -880,6 +887,38 @@ def _optimise_fun_direct_nm_once(
         )
     else:
         inc_fit, d_fit, stage2_chi2, f_fit = np.nan, np.nan, np.nan, np.nan
+
+    # The saved parameters must give the saved -logL. Inside jit, sign*10**x underflows to exactly 0 below
+    # ~2.2e-308 while numpy keeps a subnormal number, so a parameter the optimiser evaluated as 0 can be saved as
+    # 1e-308 and give another -logL. Parameters stay free: if the saved point does not reproduce chi2_i, the same
+    # point with subnormal shape entries set to 0 is tried, and the better of the two is kept with its own value.
+    if nparam > 0 and np.isfinite(chi2_i) and chi2_i < 1e29:   # 1e30 = stage 2's 'no valid fit' sentinel
+        if num_galaxy_params > 0:
+            gal = [inc_fit, d_fit] + ([f_fit] if getattr(likelihood, "fit_ml", False) else [])
+            last = getattr(likelihood, "_last_loss_priors", None)
+            _loss = (last[2] if last is not None and last[0] is eq_numpy and last[1] == integrated
+                     else likelihood.get_loss(eq_numpy, integrated, value="evaluate", include_priors=True))
+        else:
+            gal, _loss = [], loss_eval
+
+        def _val(p):
+            try:
+                v = float(_loss(jnp.asarray(np.concatenate([p, gal]), dtype=jnp.float64),
+                                xvar, yvar, yerr_lo, yerr_hi))
+            except Exception:
+                return np.inf
+            return v if np.isfinite(v) else np.inf
+        v_saved = _val(active_params)
+        if not abs(v_saved - chi2_i) <= 1e-6 * max(1.0, abs(chi2_i)):
+            flushed = np.where(np.abs(active_params) < np.finfo(float).tiny, 0.0, active_params)
+            v_flushed = _val(flushed)
+            if v_flushed < v_saved:
+                active_params, v_saved = flushed, v_flushed
+            print(f"    saved point gives {v_saved:.6f}, optimiser said {chi2_i:.6f}: saved value used", flush=True)
+            chi2_i = v_saved
+            full_params = full_from_compact(active_params, nshape, max_fun_params=max_param_shape, n_extra=n_extra)
+            if num_galaxy_params > 0:
+                stage2_chi2 = v_saved
 
     # full_params/chi2_i here are whatever will actually be returned/saved --
     # shape_fit (stage 2's joint-optimum output) if num_galaxy_params > 0,

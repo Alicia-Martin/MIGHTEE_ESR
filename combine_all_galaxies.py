@@ -1,6 +1,7 @@
 import argparse
 import csv
 import os
+from dedup import dedup, galaxy_weight
 
 import numpy as np
 import pandas as pd
@@ -71,7 +72,7 @@ def combine_one_comp(comp, galaxies, data_dir, base_run_name, use_physical_scale
                                 use_physical_scale, fn_dir)[0]
 
 
-def combine_comp_subsets(comp, subsets, data_dir, base_run_name, use_physical_scale, fn_dir):
+def combine_comp_subsets(comp, subsets, data_dir, base_run_name, use_physical_scale, fn_dir, allow_missing=False):
     """Same as combine_one_comp for several galaxy lists at once (the full sample
     and the min-points subsets). Each galaxy's codelen_matches file is read once
     and added to the sums of every subset it belongs to, so memory does not grow
@@ -92,7 +93,7 @@ def combine_comp_subsets(comp, subsets, data_dir, base_run_name, use_physical_sc
     n_variants = len(all_fcn)
     results = [{
         "unique_fcn": unique_fcn, "all_fcn": all_fcn, "aifeyn": aifeyn, "index_ref": None,
-        "negloglike_sum": np.zeros(n_variants), "codelen_sum": np.zeros(n_variants),
+        "negloglike_sum": np.zeros(n_variants), "codelen_sum": np.zeros(n_variants), "fp_sum": np.zeros(n_variants),
         "n_included": 0, "n_total": len(gals), "missing_galaxies": [], "mismatched_galaxies": [],
     } for gals in subsets]
     members = [set(gals) for gals in subsets]
@@ -128,8 +129,16 @@ def combine_comp_subsets(comp, subsets, data_dir, base_run_name, use_physical_sc
             else:
                 res["negloglike_sum"] += data[:, 0]
                 res["codelen_sum"] += data[:, 1]
+                res["fp_sum"] += galaxy_weight(galaxy) * data[:, 0]   # duplicate rule (dedup.py)
                 res["n_included"] += 1
                 res["index_ref"] = index_ref
+    # A galaxy left out of one comp would make every function of that comp look better than those of the
+    # other comps by its -logL: stop, unless explicitly allowed.
+    bad = sorted({g for res in results for g in res["missing_galaxies"]}
+                 | {g for res in results for g, _ in res["mismatched_galaxies"]})
+    if bad and not allow_missing:
+        raise SystemExit(f"comp {comp}: {len(bad)} galaxies missing or incomplete: {', '.join(bad[:20])}"
+                         f"{' ...' if len(bad) > 20 else ''} (finish those runs, or pass --allow-missing)")
     return results
 
 
@@ -152,6 +161,7 @@ def find_best_variant_per_function(result):
     negloglike_min = np.full(n_unique, np.nan)
     codelen_min = np.full(n_unique, np.nan)
     aifeyn_min = np.full(n_unique, np.nan)
+    result["fp_min"] = fp_min = np.full(n_unique, np.nan)   # fingerprint of the chosen variant (dedup.py)
 
     if index_ref is None:
         # No galaxy had this comp -- nothing to rank.
@@ -173,6 +183,8 @@ def find_best_variant_per_function(result):
         negloglike_min[i] = negloglike_sum[j]
         codelen_min[i] = codelen_sum[j]
         aifeyn_min[i] = aifeyn[j]
+        if "fp_sum" in result:
+            fp_min[i] = result["fp_sum"][j]
 
     return fcn_min, DL_min, negloglike_min, codelen_min, aifeyn_min
 
@@ -191,20 +203,20 @@ def write_report(comp, result, fcn_min, DL_min, negloglike_min, codelen_min, aif
     ptab.field_names = ["Rank", "Function", "DL (summed)", "-logL (summed)", "Codelen (summed)", "AIFeyn"]
 
     # The .dat keeps every function (it is the input of the across-comp ranking
-    # and the plots). The pretty table drops duplicates: a function whose summed
-    # -logL equals, to 0.01, that of a function already listed (lower DL).
-    seen_nll = set()
+    # and the plots), with the duplicate-rule fingerprint as 7th column. The pretty
+    # table drops duplicates (dedup.py: same -logL in every galaxy).
+    fp_min = result.get("fp_min", np.full(len(DL_min), np.nan))
     dat_path = os.path.join(out_dir, f"global_final_{comp}.dat")
     with open(dat_path, "w", newline="") as f:
         writer = csv.writer(f, delimiter=";")
         for rank, i in enumerate(idx_sorted):
-            row = [rank, fcn_min[i], DL_min[i], negloglike_min[i], codelen_min[i], aifeyn_min[i]]
+            row = [rank, fcn_min[i], DL_min[i], negloglike_min[i], codelen_min[i], aifeyn_min[i], fp_min[i]]
             writer.writerow(row)
-            key = round(negloglike_min[i], 2)
-            if len(seen_nll) < 200 and key not in seen_nll:
-                ptab.add_row([len(seen_nll), fcn_min[i], f"{DL_min[i]:.2f}", f"{negloglike_min[i]:.2f}",
-                              f"{codelen_min[i]:.2f}", f"{aifeyn_min[i]:.2e}"])
-                seen_nll.add(key)
+    shown = dedup([dict(i=i, DL=DL_min[i], negloglike=negloglike_min[i], fp=fp_min[i]) for i in idx_sorted])
+    for n, r in enumerate(shown[:200]):
+        i = r["i"]
+        ptab.add_row([n, fcn_min[i], f"{DL_min[i]:.2f}", f"{negloglike_min[i]:.2f}",
+                      f"{codelen_min[i]:.2f}", f"{aifeyn_min[i]:.2e}"])
 
     if verbose:
         print(ptab)
@@ -239,6 +251,8 @@ def _parse_args():
     )
     p.add_argument("--comps", required=True, help="Comma-separated list of complexities, e.g. 3,4,5,6,7,8")
     p.add_argument("--galaxy-file", default="galaxy_names.txt")
+    p.add_argument("--allow-missing", action="store_true", help="rank even if some galaxy files are missing "
+                   "or incomplete (they are left out of that comp's sums)")
     p.add_argument("--data-dir", default=os.getcwd())
     p.add_argument("--run-name", default="mightee", help="Base run name (before the "
                     "rho tag), matching what was passed to run_esr_mightee.py's own --run-name.")
@@ -269,7 +283,7 @@ if __name__ == "__main__":
     for comp in comps:
         print(f"\n=== comp={comp} ===")
         results = combine_comp_subsets(comp, [g for _, g in subsets], args.data_dir, args.run_name,
-                                       args.use_physical_scale, fn_dir)
+                                       args.use_physical_scale, fn_dir, allow_missing=args.allow_missing)
         for (min_points, gal_subset), result in zip(subsets, results):
             fcn_min, DL_min, negloglike_min, codelen_min, aifeyn_min = find_best_variant_per_function(result)
             write_report(comp, result, fcn_min, DL_min, negloglike_min, codelen_min, aifeyn_min,

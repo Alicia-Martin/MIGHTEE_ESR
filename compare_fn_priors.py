@@ -24,6 +24,7 @@ The aifeyn tables should reproduce the existing GLOBAL ones (sanity check).
 import argparse
 import os
 from types import SimpleNamespace
+from dedup import dedup
 
 import numpy as np
 
@@ -42,13 +43,8 @@ def prior_file(prior_lib, spec, comp):
 
 
 def dedup_rank(rows):
-    """Same de-duplication as the across-comp table: same -logL to 0.01 -> keep lowest DL."""
-    best = {}
-    for r in rows:
-        k = round(r["negloglike"], 2)
-        if k not in best or r["DL"] < best[k]["DL"]:
-            best[k] = r
-    return sorted(best.values(), key=lambda r: r["DL"])
+    """Same de-duplication as the across-comp table (dedup.py)."""
+    return dedup(rows)
 
 
 def main():
@@ -58,6 +54,8 @@ def main():
                    help="fnprior priors to compare with aifeyn, as <label>_<n> (written by compute_fn_priors.py).")
     p.add_argument("--prior-lib", default="fnprior_library/core_maths")
     p.add_argument("--galaxy-file", default="galaxy_names.txt")
+    p.add_argument("--allow-missing", action="store_true", help="rank even if some galaxy files are missing "
+                   "or incomplete (they are left out of that comp's sums)")
     p.add_argument("--data-dir", default=os.getcwd())
     p.add_argument("--run-name", default="mightee_fml")
     p.add_argument("--use-physical-scale", dest="use_physical_scale", action="store_true", default=True)
@@ -84,7 +82,7 @@ def main():
     for comp in comps:
         print(f"\n=== comp {comp} ===", flush=True)
         results = combine_comp_subsets(comp, [g for _, g in subsets], args.data_dir, args.run_name,
-                                       args.use_physical_scale, fn_dir)
+                                       args.use_physical_scale, fn_dir, allow_missing=args.allow_missing)
         n_var = len(results[0]["all_fcn"])
         prior_vals = {"aifeyn": results[0]["aifeyn"]}
         for pr in priors[1:]:
@@ -105,7 +103,7 @@ def main():
                 fcn, DL, nll, code, prior = find_best_variant_per_function(res)
                 ok = np.isfinite(DL)
                 comp_rows = [{"comp": comp, "function": fcn[i], "key": (comp, res["unique_fcn"][i]), "DL": DL[i], "negloglike": nll[i],
-                              "codelen": code[i], "aifeyn": prior[i]} for i in np.where(ok)[0]]
+                              "codelen": code[i], "aifeyn": prior[i], "fp": res["fp_min"][i]} for i in np.where(ok)[0]]
                 rows[(mp, pr)].extend(comp_rows)
                 tag = "" if mp is None else f"_minpts{mp}"
                 d = os.path.join(base, f"FNPRIOR_{pr}{tag}", f"comp{comp}")

@@ -123,6 +123,7 @@ class GalaxyFit:
         mpt = max_fun_params + n_extra
         galaxy_idx = np.arange(mpt, mpt + likelihood.num_galaxy_params)
         self.extra_idx_ext = np.concatenate([extra_idx, galaxy_idx]).astype(int)
+        self.galaxy_idx = galaxy_idx
         self.active_idx_ext = np.concatenate([self.shape_idx, self.extra_idx_ext]).astype(int)
         self.global_idx = np.asarray(global_idx, dtype=int)
         self.local_idx = np.array([j for j in self.active_idx_ext if j not in set(global_idx)], dtype=int)
@@ -230,7 +231,8 @@ class GalaxyFit:
         shape_local = np.array([j for j in self.shape_idx if j not in set(self.global_idx)], dtype=int)
         codelen, nll_final, p_final, _ = match.compute_function_codelen(
             self.fcn, theta, fish, shape_local, self.extra_idx_ext, self.local_idx,
-            self.pad_idx, self.fop, nll, number_points=10**3,
+            self.pad_idx, self.fop, nll, number_points=10**3, prior_idx=self.galaxy_idx,
+            prior_sigma=self.lk.prior_sigma,
         )
         self.p_ext = p_final
         return codelen, nll_final, np.diag(fish)[self.global_idx]

@@ -264,7 +264,7 @@ def convert_params(fcn_i, eq, integrated, theta_ML, likelihood, negloglike, max_
 
     # Check: do the saved parameters reproduce the saved -logL? (only reported, see main)
     nll_check = float(chi2_fcn(jnp.asarray(shape_fit_joint, dtype=jnp.float64), xvar, yvar, yerr_lo, yerr_hi))
-    if not abs(nll_check - negloglike) <= 0.5 + 1e-6 * abs(negloglike):
+    if not abs(nll_check - negloglike) <= 1e-3 + 1e-9 * abs(negloglike):
         not_reproduced.append((fcn_i.strip(), float(negloglike), nll_check))
 
     if nparam ==0 :

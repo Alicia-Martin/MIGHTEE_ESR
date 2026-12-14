@@ -21,7 +21,7 @@ import astropy.units as apu
 import esr.fitting.dm_likelihood as dl
 from combine_all_galaxies import DATA_FILE, galaxy_subsets
 from positivity_check import make_f, verdict, source_of, load_fits, load_refits
-from esr.fitting.mass_integral import mass_grid, mass_terms
+from esr.fitting.mass_integral import mass_grid, mass_terms_either
 
 G = astropy.constants.G.to(apu.kpc * (apu.km / apu.s) ** 2 / apu.Msun).value
 
@@ -47,7 +47,9 @@ def masses(f, shape, rho0, rs, r_obs, r_dense):
         # analytic power-law tail below; diverges only for an inner slope <= -3; nan if not resolved
         r, W, W2, _ = mass_grid(np.asarray(r_obs, float))
         fr = rho0 * np.broadcast_to(np.asarray(f(r / rs, *shape), float), r.shape)
-        m_true, diverges, unresolved = mass_terms(fr, W, W2, r, xp=np)
+        fa = (rho0 * np.broadcast_to(np.asarray(f.alt(r / rs, *shape), float), r.shape)
+              if getattr(f, "alt", None) is not None else None)
+        m_true, diverges, unresolved = mass_terms_either(fr, fa, W, W2, r, xp=np)
         diverges = bool(diverges)
         if bool(unresolved) and not diverges:
             m_true = np.full(len(r_obs), np.nan)

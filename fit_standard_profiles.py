@@ -201,7 +201,8 @@ def fit_one(galaxy, shape, args, fn_dir):
 
     codelen, negloglike, p_final, _ = match.compute_function_codelen(
         fcn_i, p_ext, fish, shape_idx, extra_idx_ext, active_idx_ext, pad_idx,
-        fop, float(fop(p_ext)), number_points=10**3, galaxy_idx=galaxy_idx,
+        fop, float(fop(p_ext)), number_points=10**3, galaxy_idx=galaxy_idx, prior_idx=galaxy_idx,
+        prior_sigma=likelihood.prior_sigma,
     )
     return negloglike, codelen, p_final, inc_fit, d_fit, len(xvar), f_fit
 

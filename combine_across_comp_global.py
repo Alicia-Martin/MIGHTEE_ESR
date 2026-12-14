@@ -1,6 +1,7 @@
 import argparse
 import csv
 import os
+from dedup import dedup, fp_of
 
 import numpy as np
 from prettytable import PrettyTable
@@ -38,7 +39,7 @@ def load_global_final(data_dir, base_run_name, rho_tag, comp, min_points=None):
     with open(dat_path, newline="") as f:
         reader = csv.reader(f, delimiter=";")
         for row in reader:
-            # rank, function, DL, negloglike, codelen, aifeyn
+            # rank, function, DL, negloglike, codelen, aifeyn[, fingerprint]
             rows.append({
                 "comp": comp,
                 "function": row[1],
@@ -46,6 +47,7 @@ def load_global_final(data_dir, base_run_name, rho_tag, comp, min_points=None):
                 "negloglike": float(row[3]),
                 "codelen": float(row[4]),
                 "aifeyn": float(row[5]),
+                "fp": fp_of(row, 6),
             })
     return rows
 
@@ -110,16 +112,9 @@ def rank_across_comps(args, rho_tag, comps, min_points=None, verbose=True):
 def write_ranking(args, all_rows, out_dir, suffix, label, n_comps, missing_comps, verbose):
     """De-duplicate rows by -logL, rank by DL, and write
     global_final_all_comps{suffix}.dat plus the pretty table."""
-    # Duplicates: functions whose summed -logL agree to 0.01 (2 decimal places)
-    # are the same fit written differently, or padded with a no-op term at a
-    # higher complexity; keep only the one with the lowest DL.
-    best_by_negloglike = {}
-    for row in all_rows:
-        key = round(row["negloglike"], 2)
-        if key not in best_by_negloglike or row["DL"] < best_by_negloglike[key]["DL"]:
-            best_by_negloglike[key] = row
-
-    deduped_rows = sorted(best_by_negloglike.values(), key=lambda r: r["DL"])
+    # Duplicates (same fit written differently, or padded with a no-op term at a higher
+    # complexity): same -logL in every galaxy (dedup.py); the lowest DL is kept.
+    deduped_rows = dedup(all_rows)
 
     ptab = PrettyTable()
     ptab.field_names = ["Rank", "Function", "Comp", "DL", "-logL", "Codelen", "AIFeyn"]
@@ -129,7 +124,7 @@ def write_ranking(args, all_rows, out_dir, suffix, label, n_comps, missing_comps
         writer = csv.writer(f, delimiter=";")
         for rank, row in enumerate(deduped_rows):
             writer.writerow([rank, row["function"], row["comp"], row["DL"],
-                              row["negloglike"], row["codelen"], row["aifeyn"]])
+                              row["negloglike"], row["codelen"], row["aifeyn"], row.get("fp", float("nan"))])
             if rank < args.top_n:
                 ptab.add_row([rank, row["function"], row["comp"], f"{row['DL']:.2f}",
                               f"{row['negloglike']:.2f}", f"{row['codelen']:.2f}", f"{row['aifeyn']:.2e}"])

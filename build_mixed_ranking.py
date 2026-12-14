@@ -23,6 +23,7 @@ import argparse
 import csv
 import glob
 import os
+from dedup import dedup, fp_of
 
 import numpy as np
 from prettytable import PrettyTable
@@ -69,6 +70,7 @@ def main():
                                global_values=r["global_values"], DL_mixed=dl, aifeyn=float(r["aifeyn"]),
                                negloglike=float(r["negloglike_sum"]),
                                codelen=float(r["codelen_local"]) + float(r["codelen_global"]),
+                               fp=fp_of([r.get("negloglike_fp")], 0),
                                converged=r.get("outer_converged", ""))
     print(f"{len(fits)} global/local fits from {len(files)} files (after --exclude {','.join(sorted(excl))})")
 
@@ -83,7 +85,7 @@ def main():
         for r in csv.reader(open(tpath, newline=""), delimiter=";"):
             rows.append(dict(type="all-local", function=r[1].strip(), comp=int(r[2]), global_idx="", global_values="",
                              DL=float(r[3]), negloglike=float(r[4]), codelen=float(r[5]), prior=float(r[6]),
-                             status=r[7] if len(r) > 7 else ""))
+                             status=r[7] if len(r) > 7 else "", fp=fp_of(r, 8)))
         cache = {}
         gl = []
         for f in fits.values():
@@ -99,15 +101,10 @@ def main():
             if np.isfinite(dl):
                 gl.append(dict(type="global/local", function=f["function"], comp=f["comp"], global_idx=f["global_idx"],
                                global_values=f["global_values"], DL=dl, negloglike=f["negloglike"], codelen=f["codelen"],
+                               fp=f["fp"],
                                prior=pr, status="outer converged" if str(f["converged"]) in ("True", "1") else
                                f"outer converged={f['converged']}"))
-        gl.sort(key=lambda r: r["DL"])
-        seen, gl_d = set(), []
-        for r in gl:
-            k = round(r["negloglike"], 2)
-            if k not in seen:
-                seen.add(k)
-                gl_d.append(r)
+        gl_d = dedup(gl)   # same -logL in every galaxy (dedup.py)
         ranked = sorted(rows + gl_d, key=lambda r: (r["DL"], r["comp"]))
         out = os.path.join(final_dir, f"MIXED{mp}_{prior}")
         os.makedirs(out, exist_ok=True)

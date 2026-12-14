@@ -100,7 +100,7 @@ def make_lambdified_eq(eq, nshape):
         return _always_inf
 
 
-def codelen_from_vector(p, Delta, active_idx):
+def codelen_from_vector(p, Delta, active_idx, prior_idx=(), prior_sigma=None):
     """Description-length contribution from the active parameters only.
 
     A parameter contributes codelen only if it's either been snapped to
@@ -110,13 +110,27 @@ def codelen_from_vector(p, Delta, active_idx):
     either the Fisher matrix or the integral fallback (e.g. two parameters
     that only enter the model through their combined product, so neither
     is individually identifiable) is floored at Delta=|theta| rather than propagating nan.
+
+    prior_idx: parameters with a real prior (Inc, D, f), whose -log p is already in -logL. They cost
+    1/2 log I = log(sqrt(12)/Delta) (codelen_derivation_inc_d.tex, boxed equation), not log 2 + log(|theta|/Delta).
+    prior_sigma (same order as prior_idx): prior widths. The prior alone gives I >= 1/sigma^2, so Delta <= sqrt(12) sigma;
+    a non-finite Delta uses that largest allowed value (as Delta = |theta| for the other parameters). Without
+    prior_sigma, a non-finite Delta is skipped.
     """
     p = np.asarray(p, dtype=float)
     Delta = np.asarray(Delta, dtype=float)
     active_idx = np.asarray(active_idx, dtype=int)
 
-    use = []
+    dmax = {int(j): (math.sqrt(12.0) * float(sg) if (sg is not None and np.isfinite(sg) and sg > 0) else np.inf)
+            for j, sg in zip(prior_idx, prior_sigma if prior_sigma is not None else [None] * len(prior_idx))}
+    use, prior_cost = [], 0.0
     for j in active_idx:
+        if int(j) in dmax:
+            d = Delta[j] if (np.isfinite(Delta[j]) and Delta[j] > 0) else np.inf
+            d = min(d, dmax[int(j)])
+            if np.isfinite(d):
+                prior_cost += 0.5 * math.log(12.0) - math.log(d)
+            continue
         if j < 0 or j >= len(p):
             continue
         if not np.isfinite(p[j]):
@@ -128,10 +142,10 @@ def codelen_from_vector(p, Delta, active_idx):
         use.append(j)
 
     if len(use) == 0:
-        return 0.0
+        return prior_cost
 
     use = np.asarray(use, dtype=int)
-    return len(use) * math.log(2.0) + float(np.sum(np.log(np.abs(p[use]) / Delta[use])))
+    return prior_cost + len(use) * math.log(2.0) + float(np.sum(np.log(np.abs(p[use]) / Delta[use])))
 
 
 def get_sigma_from_integral(p, Sigma, fop, negloglike_all, active_idx, fcn_i="", number_points=10**3,
@@ -333,7 +347,7 @@ def compute_function_codelen(
     shape_idx, extra_idx, active_idx, pad_idx,
     fop, negloglike_at_p, number_points=10**3,
     galaxy_idx=None, inc_d_cache=None, cache_key=None,
-    stats=None, hess_fn=None,
+    stats=None, hess_fn=None, prior_idx=None, prior_sigma=None,
 ):
     """
     Full production codelen for one function at one already-fitted point,
@@ -423,6 +437,8 @@ def compute_function_codelen(
         def hess_fn(q):
             return _fd_hessian(fop, q, active_idx)
 
+    prior_idx = np.asarray([] if prior_idx is None else prior_idx, dtype=int)
+
     def fop_safe(q):
         try:
             v = float(fop(np.asarray(q, dtype=float)))
@@ -436,13 +452,14 @@ def compute_function_codelen(
             q, H, live_idx, extra_idx, fop, nll, fcn_i, number_points,
             galaxy_idx=galaxy_idx if use_cache else None,
             inc_d_cache=inc_d_cache if use_cache else None,
-            cache_key=cache_key, stats=stats if use_cache else None, fop_batch=fop_batch,
+            cache_key=cache_key, stats=stats if use_cache else None, fop_batch=fop_batch, prior_idx=prior_idx,
         )
         # Unresolved (inf) or oversized Delta -> |theta|: never a discount for being
         # worse than one step (see codelen_from_vector).
         Dc = np.where(np.isfinite(Delta) & (Delta > 0), Delta, np.abs(q))
-        Dc = np.minimum(Dc, np.abs(q))
-        code = codelen_from_vector(q, Dc, active_idx)
+        capped = np.minimum(Dc, np.abs(q))
+        Dc = np.where(np.isin(np.arange(len(q)), prior_idx), Delta, capped)   # no |theta| cap for prior params
+        code = codelen_from_vector(q, Dc, active_idx, prior_idx, prior_sigma)
         return code, nll + code, Dc
 
     code0, total0, Dc0 = total_at(p, fish_mat, negloglike_at_p, active_idx, True)
@@ -487,7 +504,7 @@ def compute_function_codelen(
                     code, total, Dc = total_at(q, H, nll, live, False)
                 else:  # ESR rule: the surviving params keep their pre-snap Delta
                     Dc = Dc0.copy()
-                    code = codelen_from_vector(q, Dc, active_idx)
+                    code = codelen_from_vector(q, Dc, active_idx, prior_idx, prior_sigma)
                     total = nll + code
                 if np.isfinite(total) and total < best[0] - 1e-8:
                     best = (total, code, nll, q, Dc)
@@ -565,15 +582,29 @@ def _refit_live(fop_safe, q0, live):
 
 
 def _deltas_at(p, fish_mat, active_idx, extra_idx, fop, negloglike_at_p, fcn_i, number_points,
-               galaxy_idx=None, inc_d_cache=None, cache_key=None, stats=None, fop_batch=None):
+               galaxy_idx=None, inc_d_cache=None, cache_key=None, stats=None, fop_batch=None, prior_idx=()):
     """Delta_j = sqrt(12) Sigma_j for the params active_idx at point p (inf if unresolved).
 
-    Sigma_j = 1/sqrt(F_jj); for params with F_jj <= 0 or taking part in a negative
-    eigenvalue of the joint Fisher, the 1D integral fallback get_sigma_from_integral.
+    Sigma_j = 1/sqrt(F_jj); for params with F_jj <= 0 or not finite, the 1D integral fallback
+    get_sigma_from_integral, then the finite-difference Hessian diagonal.
     """
     max_param_total = len(p)
     active_idx = np.asarray(active_idx, dtype=int)
-    fish_mat = np.asarray(fish_mat, dtype=float)
+    fish_mat = np.array(fish_mat, dtype=float)
+    # a non-finite jax Hessian (e.g. rho0 ~ 1e164, rs ~ 1e-79 in raw units) is first replaced, entry by entry, by a
+    # finite-difference Hessian with relative steps; the 1D integral fallback below is used only where that fails too
+    # Also for fits with extreme parameters (|theta| < 1e-30 or > 1e100, e.g. rs ~ 1e-79): there the autodiff
+    # derivatives of f overflow (x ~ 1e78) and come out finite but wrong (0), so the FD Hessian is used throughout.
+    blk = fish_mat[np.ix_(active_idx, active_idx)]
+    pa = np.abs(np.asarray(p, dtype=float)[active_idx])
+    extreme = bool(np.any((pa > 0) & ((pa < 1e-30) | (pa > 1e100))))
+    if blk.size and (extreme or not np.all(np.isfinite(blk))):
+        H_fd = _fd_hessian(fop, p, active_idx)
+        swap = np.isfinite(H_fd) if extreme else (~np.isfinite(fish_mat) & np.isfinite(H_fd))
+        if np.any(swap):
+            fish_mat[swap] = H_fd[swap]
+            if stats is not None:
+                stats['n_fd_hessian'] = stats.get('n_fd_hessian', 0) + 1
     diag_fish = np.diag(fish_mat)
 
     Sigma = np.full(max_param_total, np.inf, dtype=float)
@@ -593,43 +624,13 @@ def _deltas_at(p, fish_mat, active_idx, extra_idx, fop, negloglike_at_p, fcn_i, 
                     Sigma[gi] = sv
                     cached_idx.add(int(gi))
 
-    fish_active = fish_mat[np.ix_(active_idx, active_idx)]
-    bad_participation = np.zeros(len(active_idx), dtype=bool)
-    if fish_active.size > 0:
-        if not np.all(np.isfinite(fish_active)):
-            # Can't even eigendecompose a non-finite matrix meaningfully --
-            # conservatively fall back to marking the whole block, as before.
-            bad_participation[:] = True
-        else:
-            # Test the CORRELATION matrix R = F_ij / sqrt(F_ii F_jj), not F: the params
-            # differ in scale by up to ~1e14 in F (rho0 ~ 1e7 vs Inc ~ 50), so with F
-            # (or F / max|F|) a saddle along rho0/rs has an eigenvalue far below any
-            # tolerance relative to the Inc/D ones and went undetected. R's
-            # eigenvalues are O(1) whatever the units. Params with F_jj <= 0 keep
-            # scale 1 (their Sigma is already inf).
-            d = np.abs(np.diag(fish_active))
-            s = np.where(d > 0, 1.0 / np.sqrt(np.where(d > 0, d, 1.0)), 1.0)
-            try:
-                eigvals_active, eigvecs_active = np.linalg.eigh(fish_active * np.outer(s, s))
-            except np.linalg.LinAlgError:
-                bad_participation[:] = True
-            else:
-                tol = 1e-8 * np.max(np.abs(eigvals_active))
-                eigenvector_weight_tol = 1e-6
-                for be in np.where(eigvals_active < -tol)[0]:
-                    bad_participation |= np.abs(eigvecs_active[:, be]) > eigenvector_weight_tol
-    if np.any(bad_participation):
-        bad_active_idx = active_idx[bad_participation]
-        # A fresh indefiniteness finding for THIS row overrides any cached
-        # trust from a different row -- conservative, see docstring -- but
-        # only for the parameters actually implicated, not the whole cache.
-        Sigma[bad_active_idx] = np.inf
-        cached_idx -= set(int(j) for j in bad_active_idx)
-
-    check_idx = np.array([j for j in active_idx if int(j) not in cached_idx], dtype=int)
-    if check_idx.size > 0 and np.any(
-        (Sigma[check_idx] <= 0) | np.isinf(Sigma[check_idx]) | np.isnan(Sigma[check_idx])
-    ):
+    # Sigma_j = 1/sqrt(F_jj) wherever F_jj is finite and > 0 (as ESR), even if the joint matrix is indefinite: the
+    # 1D integral fallback below is used only where F_jj <= 0 or not finite (it gave nonsense widths, e.g.
+    # Delta/|rs| = 5.5 for degenerate tiny-rs fits whose F_rr is fine).
+    # only the parameters whose own F_jj is not usable go to the integral (the others keep 1/sqrt(F_jj))
+    check_idx = np.array([j for j in active_idx if int(j) not in cached_idx
+                          and not (np.isfinite(Sigma[j]) and Sigma[j] > 0)], dtype=int)
+    if check_idx.size > 0:
         if stats is not None:
             print(f"{fcn_i}: Fisher unusable for param idx {check_idx.tolist()}, running integral fallback", flush=True)
             stats['n_integral_fallback'] = stats.get('n_integral_fallback', 0) + 1
@@ -638,6 +639,20 @@ def _deltas_at(p, fish_mat, active_idx, extra_idx, fop, negloglike_at_p, fcn_i, 
             fcn_i=fcn_i, number_points=number_points, fop_batch=fop_batch,
         )
         Sigma[np.isnan(Sigma)] = np.inf
+        # where the integral fallback fails too (e.g. rs ~ 1e-79: no limits found), the finite-difference Hessian
+        # diagonal (relative steps) before giving up
+        left = [int(j) for j in check_idx if p[j] != 0 and not (np.isfinite(Sigma[j]) and Sigma[j] > 0)]
+        if left:
+            H_fd = _fd_hessian(fop, p, active_idx)
+            for j in left:
+                if np.isfinite(H_fd[j, j]) and H_fd[j, j] > 0:
+                    Sigma[j] = 1.0 / np.sqrt(H_fd[j, j])
+        prior = set(int(j) for j in prior_idx)
+        unres = [int(j) for j in check_idx if int(j) not in prior and p[j] != 0 and not (np.isfinite(Sigma[j]) and Sigma[j] > 0)]
+        if unres and stats is not None:   # priced at Delta = |theta| (log 2, the cheapest): flagged
+            print(f"{fcn_i}: UNRESOLVED param idx {unres} (Fisher and integral both failed), priced at Delta = |theta|", flush=True)
+            if stats is not None:
+                stats['n_unresolved'] = stats.get('n_unresolved', 0) + 1
 
     if use_inc_d_cache and cache_key not in inc_d_cache:
         inc_d_cache[cache_key] = tuple(
@@ -1095,7 +1110,7 @@ def main(comp, likelihood, tmax=5, print_frequency=1000, try_integration=False,
                     shape_idx, extra_idx_ext, active_idx_ext, pad_idx,
                     fop_ext, negloglike_ext_at_p, number_points=10**3,
                     galaxy_idx=galaxy_idx, inc_d_cache=_inc_d_sigma_cache, cache_key=int(index),
-                    stats=_fallback_stats,
+                    stats=_fallback_stats, prior_idx=galaxy_idx, prior_sigma=likelihood.prior_sigma,
                 )
                 p = p_ext_final[:max_param_total]
                 Delta_capped = Delta_capped_ext[:max_param_total]

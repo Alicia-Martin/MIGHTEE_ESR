@@ -27,6 +27,7 @@ as the across-comp tables + status) and global_results_pretty_all_comps{...}.txt
 import argparse
 import csv
 import os
+from dedup import dedup, fp_of
 
 import numpy as np
 from prettytable import PrettyTable
@@ -87,7 +88,7 @@ def x_in_exponent(fn):
 
 
 def read_comp(run_dir, sub, comp):
-    """per-comp table -> list of (function, DL, -logL, codelen, prior); two formats accepted"""
+    """per-comp table -> list of (function, DL, -logL, codelen, prior, fingerprint); two formats accepted"""
     d = os.path.join(run_dir, sub, f"comp{comp}")
     for name in (f"global_final_{comp}.dat", "global_final_all_comps.dat"):
         p = os.path.join(d, name)
@@ -95,10 +96,10 @@ def read_comp(run_dir, sub, comp):
             out = []
             with open(p, newline="") as f:
                 for r in csv.reader(f, delimiter=";"):
-                    if len(r) == 6:      # rank;function;DL;-logL;codelen;aifeyn
-                        out.append((r[1].strip(), float(r[2]), float(r[3]), float(r[4]), float(r[5])))
-                    else:                # rank;function;comp;DL;-logL;codelen;prior
-                        out.append((r[1].strip(), float(r[3]), float(r[4]), float(r[5]), float(r[6])))
+                    if not r[2].strip().isdigit():   # rank;function;DL;-logL;codelen;aifeyn[;fingerprint]
+                        out.append((r[1].strip(), float(r[2]), float(r[3]), float(r[4]), float(r[5]), fp_of(r, 6)))
+                    else:                            # rank;function;comp;DL;-logL;codelen;prior[;fingerprint]
+                        out.append((r[1].strip(), float(r[3]), float(r[4]), float(r[5]), float(r[6]), fp_of(r, 7)))
             return out
     return None
 
@@ -150,18 +151,19 @@ def main():
             if pt is None:
                 summary.append(f"WARNING {sub}: no production table for comp {comp}")
                 continue
-            for fn, dl, nll, code, pr in pt:
+            for fn, dl, nll, code, pr, fp in pt:
                 u = full.unique_of(fn) or fn
                 k = (comp, u)
                 if k not in rows or dl < rows[k]["DL"]:
-                    rows[k] = dict(comp=comp, function=fn, DL=dl, negloglike=nll, codelen=code, aifeyn=pr, status="production")
+                    rows[k] = dict(comp=comp, function=fn, DL=dl, negloglike=nll, codelen=code, aifeyn=pr, fp=fp,
+                                   status="production")
             if mini.ok:
                 bt = read_comp(best_dir, sub, comp)
                 if bt is None:
                     summary.append(f"WARNING {sub}: no best-of-runs table for comp {comp} (combine_all_galaxies.py "
                                    f"--run-name {a.best_run} not run?)")
                     continue
-                for fn, dl, nll, code, pr in bt:
+                for fn, dl, nll, code, pr, fp in bt:
                     u = mini.unique_of(fn) or fn
                     # the best-of-runs fits were saved with 8 digits: where the production fit, redone with all
                     # the digits (redo_rounding.py), is now better, keep it
@@ -170,7 +172,8 @@ def main():
                         if np.isfinite(rows[(comp, u)]["DL"]):
                             continue
                     st = "verified" if conv.get((comp, u), 0) else "verified-NOT-converged"
-                    rows[(comp, u)] = dict(comp=comp, function=fn, DL=dl, negloglike=nll, codelen=code, aifeyn=pr, status=st)
+                    rows[(comp, u)] = dict(comp=comp, function=fn, DL=dl, negloglike=nll, codelen=code, aifeyn=pr, fp=fp,
+                                           status=st)
         out_dir = os.path.join(final_dir, f"GLOBAL{tag}" if a.prior is None else f"FNPRIOR_{a.prior}{tag}")
         os.makedirs(out_dir, exist_ok=True)
         summary.append(f"--- {sub}: {n_kept} verified functions where production is now better (production kept)")
@@ -184,17 +187,13 @@ def main():
         tables = (("", allr), ("_no_nested_pow", no_np),
                   ("_no_nested_pow_no_xpowx", [r for r in no_np if not x_in_exponent(r["function"])[0]]))
         for suffix, keep in tables:
-            best = {}
-            for r in keep:
-                key = round(r["negloglike"], 2)
-                if key not in best or r["DL"] < best[key]["DL"]:
-                    best[key] = r
-            ranked = sorted(best.values(), key=lambda r: r["DL"])
+            ranked = dedup(keep)   # same -logL in every galaxy (dedup.py)
             pt_ = PrettyTable(["Rank", "Function", "Comp", "DL", "dDL", "-logL", "Codelen", "Prior", "Status"])
             with open(os.path.join(out_dir, f"global_final_all_comps{suffix}.dat"), "w", newline="") as f:
                 w = csv.writer(f, delimiter=";")
                 for i, r in enumerate(ranked):
-                    w.writerow([i, r["function"], r["comp"], r["DL"], r["negloglike"], r["codelen"], r["aifeyn"], r["status"]])
+                    w.writerow([i, r["function"], r["comp"], r["DL"], r["negloglike"], r["codelen"], r["aifeyn"], r["status"],
+                                r["fp"]])
                     if i < a.top_n:
                         pt_.add_row([i, r["function"], r["comp"], f"{r['DL']:.2f}", f"{r['DL'] - ranked[0]['DL']:.2f}",
                                      f"{r['negloglike']:.2f}", f"{r['codelen']:.2f}", f"{r['aifeyn']:.2f}", r["status"]])
