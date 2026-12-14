@@ -3,7 +3,6 @@ import sympy
 import signal
 import sys
 import itertools
-from mpi4py import MPI
 from contextlib import contextmanager
 import csv
 import ast
@@ -18,9 +17,30 @@ from esr.generation.custom_printer import ESRPrinter
 from esr.fitting.sympy_symbols import *
 
 
-comm = MPI.COMM_WORLD
-rank = comm.Get_rank()
-size = comm.Get_size()
+# MPI is only needed by the function-generation code. An independent-block fitting
+# task (ESR_BLOCK set, see esr/fitting/parallel.py) does not initialise MPI at all,
+# which keeps it free of the scheduler/PMI environment inside a Slurm array task.
+class _SerialComm:
+    def Barrier(self):
+        pass
+
+    def scatter(self, x, root=0):
+        return x[0]
+
+    def gather(self, x, root=0):
+        return [x]
+
+    def bcast(self, x, root=0):
+        return x
+
+
+if "ESR_BLOCK" in os.environ or os.environ.get("ESR_NO_MPI", "0") == "1":
+    comm, rank, size = _SerialComm(), 0, 1
+else:
+    from mpi4py import MPI
+    comm = MPI.COMM_WORLD
+    rank = comm.Get_rank()
+    size = comm.Get_size()
 
 class TimeoutException(Exception): pass
 
@@ -1106,7 +1126,7 @@ def simplify_inv_subs(inv_subs, all_dup):
     return new_inv
     
     
-def load_subs(fname, max_param, use_sympy=True, bcast_res=True):
+def load_subs(fname, max_param, use_sympy=True, bcast_res=True, row_range=None):
     """Load the subsitutions required to convert between all and unique functions
     
     Args:
@@ -1114,6 +1134,9 @@ def load_subs(fname, max_param, use_sympy=True, bcast_res=True):
         :max_param (int): maximum number of parameters to consider
         :use_sympy (bool, default=True): whether to convert substituions to sympy objects (True) or leave as strings (False)
         :bcast_res (bool, default=True): whether to allow all ranks to have the substitutions (True) or just the 0th rank (False)
+        :row_range (tuple, default=None): (start, end) -- only parse these rows (serial runs only;
+            with several MPI ranks it is ignored and every row is returned). match.py uses it so a
+            block of all_equations rows does not sympify the substitutions of every other row.
         
     Returns:
         :all_subs (list): list of substitutions required to convert between all and unique functions. Each item is either a dictionary with sympy objects as keys and values (use_sympy=True) or a string version of this dictionary (use_sympy=False). If bcast_res=True, then all ranks have this list, otherwise only rank 0 has this list and all other ranks return None.
@@ -1124,6 +1147,8 @@ def load_subs(fname, max_param, use_sympy=True, bcast_res=True):
         with open(fname, 'r') as f:
             reader = csv.reader(f, delimiter=';')
             subs = [r for r in reader]
+        if row_range is not None and size == 1:
+            subs = subs[row_range[0]:row_range[1]]
         i = np.array_split(np.arange(len(subs)), size)
         all_subs = [None] * size
         for r in range(size):

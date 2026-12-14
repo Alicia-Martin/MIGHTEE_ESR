@@ -2,7 +2,6 @@ import numpy as np
 import math
 from scipy.optimize import minimize
 import sympy
-from mpi4py import MPI
 import warnings
 import os
 import sys
@@ -20,9 +19,8 @@ warnings.filterwarnings("ignore")
 
 use_relative_dx = True              # CHANGE
 
-comm = MPI.COMM_WORLD
-rank = comm.Get_rank()
-size = comm.Get_size()
+from esr.fitting.parallel import (comm, rank, size, BLOCKED, MERGE_AT_STAGE_END, merge_parts,
+                                  check_failures, clear_jax_if_large, report_not_reproduced)
 
 # functions whose saved parameters do not give the saved -logL: (function, saved, recomputed)
 not_reproduced = []
@@ -55,10 +53,20 @@ def load_loglike(comp, likelihood, data_start, data_end, split=True):
     max_param_total is computed the same deterministic way test_all.py's main() does, rather
     than inferred from file width, so the params/Inc/D/stage2_chi2 columns split unambiguously.
     """
+    own_part = BLOCKED and split
+    if own_part:
+        # Independent block: test_all's own per-block file (same columns, rows
+        # data_start..data_end-1), since the per-galaxy merge has not run yet.
+        path = likelihood.temp_dir + "/chi2_comp" + str(comp) + "weights_" + str(rank) + ".dat"
+        split = False
+    else:
+        path = likelihood.out_dir + "/negloglike_comp" + str(comp) + ".dat"
     if rank == 0:
-        print(likelihood.out_dir + "/negloglike_comp"+str(comp)+".dat")
-    data = np.genfromtxt(likelihood.out_dir + "/negloglike_comp"+str(comp)+".dat")
+        print(path)
+    data = np.genfromtxt(path)
     data = np.atleast_2d(data)
+    if own_part and data.shape[0] != data_end - data_start:
+        raise RuntimeError(f"{path}: {data.shape[0]} rows, expected {data_end - data_start}")
 
     max_param_shape = int(max(4, np.floor((comp - 1) / 2)))
     n_extra = 2 if getattr(likelihood, "use_physical_scale", False) else 0
@@ -477,7 +485,14 @@ def main(comp, likelihood, tmax=5, print_frequency=50, try_integration=False, ma
     # written to its own file below, never fed into codelen/DL.
     flagged_rows = []
     print(len(fcn_list_proc), flush=True)
+    n_tried, n_raised = 0, 0
     for i in range(len(fcn_list_proc)):           # Consider all possible complexities
+        # Bound memory: JAX keeps every compiled program (one or more per row). Cleared
+        # only when memory is actually large: clearing also drops the compiled single
+        # operations these stages reuse from row to row, and clearing every 50 rows
+        # made Fisher ~2.5x slower.
+        if i % 20 == 0:
+            clear_jax_if_large()
         if rank == 0 and ((i == 0) or ((i+1) % print_frequency == 0)):
             print(f'{i+1} of {len(fcn_list_proc)}', flush=True)
         if np.isnan(negloglike[i]) or np.isinf(negloglike[i]):
@@ -486,15 +501,25 @@ def main(comp, likelihood, tmax=5, print_frequency=50, try_integration=False, ma
             continue
 
         theta_ML = params_proc[i,:]
-        # try:
         fcn_i = fcn_list_proc[i].replace('\n', '')
         fcn_i = fcn_list_proc[i].replace('\'', '')
-        fcn_i, eq, integrated = likelihood.run_sympify(fcn_i, tmax=tmax, try_integration=try_integration)
-        params[i,:], negloglike[i], deriv[i,:], codelen[i], galaxy_hessian_all[i,:], flag_reason = convert_params(
-            fcn_i, eq, integrated, theta_ML, likelihood, negloglike[i],
-            max_param=max_param, max_fun_param=max_fun_params,
-            inc_ML=inc_fit_proc[i], d_ML=d_fit_proc[i], f_ML=f_fit_proc[i],
-        )
+        n_tried += 1
+        try:
+            fcn_i, eq, integrated = likelihood.run_sympify(fcn_i, tmax=tmax, try_integration=try_integration)
+            params[i,:], negloglike[i], deriv[i,:], codelen[i], galaxy_hessian_all[i,:], flag_reason = convert_params(
+                fcn_i, eq, integrated, theta_ML, likelihood, negloglike[i],
+                max_param=max_param, max_fun_param=max_fun_params,
+                inc_ML=inc_fit_proc[i], d_ML=d_fit_proc[i], f_ML=f_fit_proc[i],
+            )
+        except Exception as e:
+            # Same treatment as an unfittable function (codelen = nan, which match.py
+            # and combine_DL.py skip); counted, and the stage fails if too many raise.
+            print(f"WARNING: Fisher for function {i} ({fcn_i.strip()!r}) raised "
+                  f"{type(e).__name__}: {e} -- recording codelen = nan", flush=True)
+            n_raised += 1
+            codelen[i] = np.nan
+            deriv[i, :] = np.nan
+            continue
         if flag_reason:
             flagged_rows.append(f"{fcn_i};{flag_reason}")
         # except NameError:
@@ -549,54 +574,45 @@ def main(comp, likelihood, tmax=5, print_frequency=50, try_integration=False, ma
     # length, and always keyed by the same row -- see convert_params's own
     # docstring for why match.py wants this data at all.
     out_arr_deriv = np.hstack([out_arr_deriv, galaxy_hessian_all])
-    np.savetxt(likelihood.temp_dir + '/codelen_deriv_'+str(comp)+'_'+str(rank)+'.dat', out_arr, fmt='%.7e')
-    np.savetxt(likelihood.temp_dir + '/derivs_'+str(comp)+'_'+str(rank)+'.dat', out_arr_deriv, fmt='%.7e')
-    comm.Barrier()
-
-    if rank == 0:
-        string = 'cat `find ' + likelihood.temp_dir + '/ -name "codelen_deriv_'+str(comp)+'_*.dat" | sort -V` > ' + likelihood.out_dir + '/codelen_comp'+str(comp)+'_deriv.dat'
-        os.system(string)
-        string = 'rm ' + likelihood.temp_dir + '/codelen_deriv_'+str(comp)+'_*.dat'
-        os.system(string)
-
-        string = 'cat `find ' + likelihood.temp_dir + '/ -name "derivs_'+str(comp)+'_*.dat" | sort -V` > ' + likelihood.out_dir + '/derivs_comp'+str(comp)+'.dat'
-        os.system(string)
-        string = 'rm ' + likelihood.temp_dir + '/derivs_'+str(comp)+'_*.dat'
-        os.system(string)
-
-    comm.Barrier()
-
-    # Plausibility-flag list (indefinite-after-snap-to-zero, from
-    # convert_params) -- same per-rank-write-then-rank-0-concatenate pattern
-    # as test_all.py's own flagged_comp{N}.dat, into its own file (a
-    # different name, since this is a different pipeline stage and a
-    # different flag type) so it never touches the existing format
-    # match.py/combine_DL.py already parse. Written every rank (even if
-    # empty) so the find/cat/sort below behaves uniformly.
-    with open(likelihood.temp_dir + '/flagged_indefinite_comp' + str(comp) + '_' + str(rank) + '.dat', 'w') as f:
+    t, c = likelihood.temp_dir, str(comp)
+    for name, arr in [('/codelen_deriv_' + c + '_' + str(rank) + '.dat', out_arr),
+                      ('/derivs_' + c + '_' + str(rank) + '.dat', out_arr_deriv)]:
+        np.savetxt(t + name + '.tmp', arr, fmt='%.7e')
+        os.replace(t + name + '.tmp', t + name)
+    # Plausibility-flag list (indefinite-after-snap-to-zero, from convert_params),
+    # in its own file; written by every rank (even if empty) so the merge sees every part.
+    with open(t + '/flagged_indefinite_comp' + c + '_' + str(rank) + '.dat', 'w') as f:
         for row in flagged_rows:
             f.write(row + '\n')
-
     comm.Barrier()
 
-    if rank == 0:
-        string = 'cat `find ' + likelihood.temp_dir + '/ -name "flagged_indefinite_comp'+str(comp)+'_*.dat" | sort -V` > ' + likelihood.out_dir + '/flagged_indefinite_comp'+str(comp)+'.dat'
-        os.system(string)
-        string = 'rm ' + likelihood.temp_dir + '/flagged_indefinite_comp'+str(comp)+'_*.dat'
-        os.system(string)
+    # MPI/serial run: rank 0 merges now. Independent blocks are merged later by
+    # parallel.merge_fit (run_esr_mightee.py --stage merge-fit).
+    if MERGE_AT_STAGE_END:
+        o = likelihood.out_dir
+        merge_parts(t, 'codelen_deriv_' + c + '_{}.dat', size, o + '/codelen_comp' + c + '_deriv.dat')
+        merge_parts(t, 'derivs_' + c + '_{}.dat', size, o + '/derivs_comp' + c + '.dat')
+        merge_parts(t, 'flagged_indefinite_comp' + c + '_{}.dat', size,
+                    o + '/flagged_indefinite_comp' + c + '.dat')
 
+    check_failures('test_all_Fisher', n_raised, n_tried)
     comm.Barrier()
 
     # Functions whose saved parameters do not give the saved -logL (e.g. too few digits saved):
     # match.py would score them at a wrong point, so they have to be redone.
-    failed = comm.gather(list(not_reproduced), root=0)
-    if rank == 0:
-        failed = [x for part in failed for x in part]
-        with open(likelihood.out_dir + '/not_reproduced_comp' + str(comp) + '.dat', 'w') as f:
-            for fcn, saved, new in failed:
-                f.write(f'{fcn};{saved:.10g};{new:.10g}\n')
-        print(f'CHECK saved parameters, comp {comp}: {len(failed)} functions do not reproduce their -logL'
-              + (' -> not_reproduced_comp' + str(comp) + '.dat' if failed else ''), flush=True)
+    # One part file per rank/block (independent blocks have no comm.gather), merged like the
+    # files above: here for MPI/serial runs, by parallel.merge_fit for blocks.
+    part = t + '/not_reproduced_comp' + c + '_' + str(rank) + '.dat'
+    with open(part + '.tmp', 'w') as f:
+        for fcn, saved, new in not_reproduced:
+            f.write(f'{fcn};{saved:.10g};{new:.10g}\n')
+    os.replace(part + '.tmp', part)
+    if not MERGE_AT_STAGE_END:
+        print(f'CHECK saved parameters, comp {comp}, block {rank}: {len(not_reproduced)} functions '
+              'do not reproduce their -logL', flush=True)
+    comm.Barrier()
+    if MERGE_AT_STAGE_END:
+        report_not_reproduced(comp, likelihood, size)
     comm.Barrier()
 
     return

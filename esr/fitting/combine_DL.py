@@ -1,6 +1,5 @@
 import math
 import numpy as np
-from mpi4py import MPI
 import os, sys
 from prettytable import PrettyTable
 import csv
@@ -8,9 +7,7 @@ import pandas as pd
 
 import esr.fitting.test_all as test_all
 
-comm = MPI.COMM_WORLD
-rank = comm.Get_rank()
-size = comm.Get_size()
+from esr.fitting.parallel import comm, rank, size, merge_parts
 
 def _read_table(path):
     """Whitespace-separated numeric file -> 2D float64 array (one row per line)."""
@@ -128,26 +125,29 @@ def main(comp, likelihood, print_frequency=1000):
     xarr = np.linspace(0, len(fcn_list)-1, len(fcn_list)).astype(int)           # Indices of all the unique fcns, which are what we're looping over
     xarr_proc = xarr[data_start:data_end]        # Which unique function indices this proc will look at
 
+    # Rows of each unique function, in their original order (stable sort), found once
+    # instead of comparing the whole index column for every unique function
+    # (O(N_unique * N_all): ~13 min per galaxy at comp 9).
+    order = np.argsort(index, kind='stable')
+    bounds = np.searchsorted(index[order], np.stack([xarr_proc, xarr_proc + 1]))
     for i in range(len(fcn_list_proc)):          # Loop over all unique fcns to find variant with min codelength
         if rank==0 and i%print_frequency==0:
             print(f'{i+1} of {len(fcn_list_proc)}', flush=True)
-        # print(fcn_list_proc[i])
-        negloglike_i, codelen_i, aifeyn_i = negloglike[index==xarr_proc[i]], codelen[index==xarr_proc[i]], aifeyn[index==xarr_proc[i]]           # Arrays of all variants for this unique fcn
-        # print(fcn_list_proc[i], negloglike_i, codelen_i, aifeyn_i)
-        Nconv_i = Nconv[index==xarr_proc[i]]
-        Niter_i = Niter[index==xarr_proc[i]]
-        time_i = time[index==xarr_proc[i]]
-        m = (index==xarr_proc[i])
-        fcn_list_all_i = [fcn_list_all[j] for j in np.flatnonzero(m)]   # same list, without a Python pass over every row
-        # print(fcn_list_all_i)
-        params_i = params[index==xarr_proc[i], :]
-        inc_i = inc_col[index==xarr_proc[i]]
-        d_i = d_col[index==xarr_proc[i]]
-        f_i = f_col[index==xarr_proc[i]]
+        m = order[bounds[0, i]:bounds[1, i]]     # Rows of all variants for this unique fcn
+        negloglike_i, codelen_i, aifeyn_i = negloglike[m], codelen[m], aifeyn[m]
+        Nconv_i = Nconv[m]
+        Niter_i = Niter[m]
+        time_i = time[m]
+        fcn_list_all_i = [fcn_list_all[j] for j in m]
+        params_i = params[m, :]
+        inc_i = inc_col[m]
+        d_i = d_col[m]
+        f_i = f_col[m]
         DL = negloglike_i + codelen_i + aifeyn_i
         # print(DL)
 
-        # Unique functions with no row in all_equations: DL = NaN (left out of the ranking).
+        # Unique functions with no row in all_equations (the public ESR library has such
+        # entries from comp 7 up: 5 at comp 7, 209 at comp 9): DL = NaN (left out of the ranking).
         if len(DL) == 0:
             DL_min[i] = np.nan
             aifeyn_min[i] = np.nan
@@ -195,15 +195,10 @@ def main(comp, likelihood, print_frequency=1000):
     comm.Barrier()
 
     if rank == 0:
-        string = 'cat `find ' + likelihood.temp_dir + '/ -name "'+prefix+str(comp)+'_*.dat" | sort -V` > ' + likelihood.out_dir + '/'+prefix+'comp'+str(comp)+'.dat'
-        os.system(string)
-        string = 'rm ' + likelihood.temp_dir + '/'+prefix+str(comp)+'_*.dat'
-        os.system(string)
-        
-        string = 'cat `find ' + likelihood.temp_dir + '/ -name "'+prefix+'fcn_'+str(comp)+'_*.dat" | sort -V` > ' + likelihood.out_dir + '/'+prefix+'fcn_comp'+str(comp)+'.dat'
-        os.system(string)
-        string = 'rm ' + likelihood.temp_dir + '/'+prefix+'fcn_'+str(comp)+'_*.dat'
-        os.system(string)
+        merge_parts(likelihood.temp_dir, prefix + str(comp) + '_{}.dat', size,
+                    likelihood.out_dir + '/' + prefix + 'comp' + str(comp) + '.dat')
+        merge_parts(likelihood.temp_dir, prefix + 'fcn_' + str(comp) + '_{}.dat', size,
+                    likelihood.out_dir + '/' + prefix + 'fcn_comp' + str(comp) + '.dat')
         
     if rank==0:         # The rest is done by just one proc
         data = np.genfromtxt(likelihood.out_dir + '/'+prefix+'comp'+str(comp)+'.dat')            # This is the combined results from all procs, and the rest should be as before

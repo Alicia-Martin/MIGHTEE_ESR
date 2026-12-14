@@ -102,7 +102,10 @@ def combine_comp_subsets(comp, subsets, data_dir, base_run_name, use_physical_sc
         out_dir = galaxy_out_dir(data_dir, base_run_name, rho_tag, galaxy, comp)
         matches_file = os.path.join(out_dir, f"codelen_matches_comp{comp}.dat")
         problem = None
-        if not os.path.exists(matches_file):
+        if not (os.path.exists(matches_file)
+                and os.path.exists(os.path.join(out_dir, f"results_pretty_{comp}.txt"))):
+            # results_pretty is written last (combine_DL), so a galaxy whose pipeline
+            # is still running counts as missing rather than contributing a partial file.
             problem = "missing"
         else:
             # Only columns 0:3 (negloglike, codelen, unique-function index) are used.

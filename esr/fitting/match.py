@@ -12,7 +12,6 @@ import jax.numpy as jnp
 from jax import vmap
 import scipy
 from scipy.optimize import brentq
-from mpi4py import MPI
 
 import esr.fitting.test_all as test_all
 import esr.fitting.test_all_Fisher as test_all_Fisher
@@ -21,9 +20,7 @@ import esr.generation.simplifier as simplifier
 
 warnings.filterwarnings("ignore")
 
-comm = MPI.COMM_WORLD
-rank = comm.Get_rank()
-size = comm.Get_size()
+from esr.fitting.parallel import comm, rank, size, MERGE_AT_STAGE_END, merge_parts, check_failures, clear_jax_if_large
 
 # Snapping options (compute_function_codelen):
 #  SNAP_ALL_SUBSETS: every subset of the non-zero shape params may be pinned to 0, not
@@ -746,7 +743,9 @@ def main(comp, likelihood, tmax=5, print_frequency=1000, try_integration=False,
     n_extra = 2 if use_physical_scale else 0
     fit_ml = getattr(likelihood, "fit_ml", False)
 
-    all_inv_subs_proc = simplifier.load_subs(invsubs_file, max_param_total)[data_start:data_end]
+    all_inv_subs_proc = simplifier.load_subs(invsubs_file, max_param_total, row_range=(data_start, data_end))
+    if simplifier.size > 1:  # MPI: load_subs returned every row
+        all_inv_subs_proc = all_inv_subs_proc[data_start:data_end]
     matches_proc = np.atleast_1d(np.loadtxt(match_file).astype(int))[data_start:data_end]
 
     # derivs_comp{N}.dat holds the shape/extra Hessian upper-triangle
@@ -812,7 +811,14 @@ def main(comp, likelihood, tmax=5, print_frequency=1000, try_integration=False,
         previous = np.atleast_2d(np.loadtxt(likelihood.out_dir + "/codelen_matches_comp" + str(comp) + ".dat"))
 
     n_skipped_5param = 0
+    n_tried, n_raised = 0, 0
     for i in range(len(fcn_list_proc)):
+        # Bound memory: JAX keeps every compiled program (one or more per row). Cleared
+        # only when memory is actually large: clearing also drops the compiled single
+        # operations these stages reuse from row to row, and clearing every 50 rows
+        # made Fisher ~2.5x slower.
+        if i % 20 == 0:
+            clear_jax_if_large()
         if rank == 0 and ((i == 0) or ((i + 1) % print_frequency == 0)):
             print(f"{i + 1} of {len(fcn_list_proc)}", flush=True)
 
@@ -857,255 +863,264 @@ def main(comp, likelihood, tmax=5, print_frequency=1000, try_integration=False,
             n_skipped_5param += 1
             continue
 
-        full_cache_key = (fcn_i, int(index))
-        if full_cache_key in _full_result_cache:
-            codelen[i], negloglike_all[i], p_cached, Delta_capped_cached = _full_result_cache[full_cache_key]
-            params[i, :] = p_cached
-            Deltas[i, :] = Delta_capped_cached
-            continue
-
-        if index not in _joint_polish_cache:
-            canonical_fcn = fcn_list_unique[index].replace("'", "")
-            canonical_fcn_i, canonical_eq, canonical_integrated = likelihood.run_sympify(
-                canonical_fcn, tmax=tmax, try_integration=try_integration
-            )
-
-            canonical_nshape = likelihood.nparam_shape
-            measured_canonical = np.asarray(params_meas[index, :], dtype=float)
-            shape_fit_joint = np.concatenate([
-                measured_canonical[:canonical_nshape],
-                measured_canonical[max_fun_params:max_fun_params + n_extra],
-            ])
-            inc_fit_joint, d_fit_joint = inc_fit[index], d_fit[index]
-            galaxy_vals_joint = [inc_fit_joint, d_fit_joint] + ([f_fit[index]] if fit_ml else [])
-            _joint_polish_cache[index] = (shape_fit_joint, galaxy_vals_joint, canonical_nshape)
-
-        shape_fit_joint, galaxy_vals_joint, canonical_nshape = _joint_polish_cache[index]
-
-        fcn_i, eq, integrated = likelihood.run_sympify(fcn_i, tmax=tmax, try_integration=try_integration)
-        eq_numpy = make_lambdified_eq(eq, nshape)
-
-        loss_template = likelihood.get_loss(
-            eq_numpy, integrated, value="evaluate", include_priors=True,
-            fixed_galaxy_params=tuple(galaxy_vals_joint),
-        )
-        chi2_fcn = likelihood.get_wrapped_like(loss_template)
-
-        def fop(theta):
-            theta = jnp.asarray(theta, dtype=float)
-            return chi2_fcn(theta[active_idx], xvar, yvar, yerr_lo, yerr_hi)
-
-        fish_flat = np.asarray(all_fish[index, :], dtype=float)
-        fish_mat = flat_upper_to_matrix(fish_flat, max_param_total)
-
-        p = np.zeros(max_param_total, dtype=float)
-        jinv_shape = None
+        n_tried += 1
         try:
-            if canonical_nshape > 0:
-                p_shape, _, jinv_shape = simplifier.convert_params(
-                    shape_fit_joint[:canonical_nshape],
-                    fish_flat,
-                    all_inv_subs_proc[i],
-                    n=max_param_total,
+            full_cache_key = (fcn_i, int(index))
+            if full_cache_key in _full_result_cache:
+                codelen[i], negloglike_all[i], p_cached, Delta_capped_cached = _full_result_cache[full_cache_key]
+                params[i, :] = p_cached
+                Deltas[i, :] = Delta_capped_cached
+                continue
+
+            if index not in _joint_polish_cache:
+                canonical_fcn = fcn_list_unique[index].replace("'", "")
+                canonical_fcn_i, canonical_eq, canonical_integrated = likelihood.run_sympify(
+                    canonical_fcn, tmax=tmax, try_integration=try_integration
                 )
-                p_shape = np.asarray(p_shape, dtype=float).ravel()
-                n_assign = min(nshape, len(p_shape))
-                p[:n_assign] = p_shape[:n_assign]
-        except Exception as e:
-            # No zero-padding fallback here -- matching CLASH's own
-            # match.py, which excludes a row outright (there: codelen=inf)
-            # whenever this reparametrization raises, rather than trying to
-            # salvage a partial answer. The most common trigger is
-            # structurally unrecoverable, not a transient glitch: nshape >
-            # canonical_nshape (this row's own function has genuinely more
-            # real shape parameters than the canonical form it's a duplicate
-            # of), which has no valid transform at all -- there's no
-            # legitimate way to fill in parameters the canonical fit never
-            # had. Silently zero-filling those slots (the old behaviour)
-            # gave every such row an identical, fabricated point rather than
-            # a real fit, which is worse than excluding it.
-            print(f"match.py: shape reparametrization failed for row {i} "
-                  f"({fcn_i}): {type(e).__name__}: {e} -- excluding (no valid transform, "
-                  f"matching CLASH's own except-and-exclude behaviour).", flush=True)
-            print(f"  nshape={nshape}  canonical_nshape={canonical_nshape}  "
-                  f"inv_subs={all_inv_subs_proc[i]!r}", flush=True)
-            codelen[i] = np.nan
-            continue
 
-        # simplifier.convert_params can produce nan/inf WITHOUT raising --
-        # e.g. a substitution that divides by a canonical shape symbol
-        # (a0 -> 1/a0, a0 -> a0/a1, ...) evaluated via sympy.lambdify
-        # compiles to plain numpy arithmetic, and numpy does not raise on
-        # 1.0/0.0 or 0.0/0.0 (silently inf/nan, just a RuntimeWarning) --
-        # and test_all_Fisher.py's own snap-to-zero step can legitimately
-        # leave a canonical shape parameter at EXACTLY 0.0, so dividing by
-        # it is a real, reachable case, not a hypothetical one. The
-        # except-and-exclude block above only catches a raised exception;
-        # this catches the silent case, before it ever reaches fop(p) or
-        # the (expensive, and by construction unresolvable) integral
-        # fallback for a parameter whose own ML value is already garbage.
-        if not np.all(np.isfinite(p[shape_idx])):
-            print(f"match.py: shape reparametrization for row {i} ({fcn_i}) produced a "
-                  f"non-finite value with no exception raised -- p={p}, "
-                  f"inv_subs={all_inv_subs_proc[i]!r} -- excluding.", flush=True)
-            codelen[i] = np.nan
-            continue
+                canonical_nshape = likelihood.nparam_shape
+                measured_canonical = np.asarray(params_meas[index, :], dtype=float)
+                shape_fit_joint = np.concatenate([
+                    measured_canonical[:canonical_nshape],
+                    measured_canonical[max_fun_params:max_fun_params + n_extra],
+                ])
+                inc_fit_joint, d_fit_joint = inc_fit[index], d_fit[index]
+                galaxy_vals_joint = [inc_fit_joint, d_fit_joint] + ([f_fit[index]] if fit_ml else [])
+                _joint_polish_cache[index] = (shape_fit_joint, galaxy_vals_joint, canonical_nshape)
 
-        # Zero the padding block always.
-        if len(pad_idx) > 0:
-            p[pad_idx] = 0.0
+            shape_fit_joint, galaxy_vals_joint, canonical_nshape = _joint_polish_cache[index]
 
-        # Keep any extra parameters (rho0, rs) at the end -- from
-        # shape_fit_joint's own extras (the TRUE joint rho0/rs), not
-        # test_all.py's raw pre-joint saved values.
-        if n_extra > 0 and len(extra_idx) > 0:
-            p[extra_idx] = shape_fit_joint[canonical_nshape:canonical_nshape + n_extra]
+            fcn_i, eq, integrated = likelihood.run_sympify(fcn_i, tmax=tmax, try_integration=try_integration)
+            eq_numpy = make_lambdified_eq(eq, nshape)
 
-        negloglike_all[i] = float(fop(p))
-
-        if not np.isfinite(negloglike_all[i]):
-            codelen[i] = np.nan
-            continue
-
-        num_galaxy_params = getattr(likelihood, "num_galaxy_params", 0)
-        if num_galaxy_params > 0:
-            galaxy_idx = np.arange(max_param_total, max_param_total + num_galaxy_params)
-            extra_idx_ext = np.concatenate([extra_idx, galaxy_idx]).astype(int)
-            active_idx_ext = np.concatenate([shape_idx, extra_idx_ext]).astype(int)
-            p_ext = np.concatenate([p, galaxy_vals_joint])
-
-            # Build this row's own FULL [shape, extra, Inc, D] Hessian via a
-            # cheap linear (Jacobian congruence) transform of the CANONICAL
-            # function's own full joint Hessian (test_all_Fisher's saved
-            # shape+extra block plus the Inc/D block and shape/extra-to-Inc/D
-            # cross terms, both read from derivs_comp{N}.dat -- see all_fish/
-            # all_galaxy_fisher's column split above), instead of a second,
-            # expensive per-row JAX autodiff Hessian call.
-            #
-            # Why this is valid: inv_subs only ever substitutes the SHAPE
-            # symbols (a0..a3) -- it never touches rho0/rs or Inc/D -- so
-            # the full Jacobian relating this row's own [shape,extra,Inc,D]
-            # to the canonical function's is BLOCK-DIAGONAL: jinv_shape on
-            # the shape block, identity everywhere else. A block-diagonal
-            # congruence transform of the full canonical Hessian correctly
-            # propagates cross-terms too (ordinary multivariable chain
-            # rule) -- verified numerically on a toy case with a genuine
-            # rescaling substitution (not just a permutation), reproducing
-            # a fresh row-level Hessian bit-for-bit, shape-Inc cross term
-            # included. Only valid when canonical_nshape == nshape (always
-            # true whenever inv_subs is non-NaN-sentinel, i.e. whenever
-            # this code path is even reached) and when jinv_shape/the saved
-            # galaxy Hessian data are actually available.
-            fish_mat_ext = None
-            n_model_compact = canonical_nshape + n_extra
-            galaxy_row = (
-                all_galaxy_fisher[index, :]
-                if all_galaxy_fisher is not None and index < all_galaxy_fisher.shape[0]
-                else None
-            )
-            if (
-                galaxy_row is not None
-                and np.all(np.isfinite(galaxy_row))
-                and canonical_nshape == nshape
-                and (canonical_nshape == 0 or jinv_shape is not None)
-            ):
-                try:
-                    compact_shape_idx = np.arange(canonical_nshape)
-                    compact_extra_idx = np.arange(canonical_nshape, n_model_compact)
-                    padded_shape_idx = np.arange(canonical_nshape)
-                    padded_extra_idx = np.arange(max_fun_params, max_fun_params + n_extra)
-                    padded_combo_idx = np.concatenate([padded_shape_idx, padded_extra_idx]).astype(int)
-                    compact_combo_idx = np.concatenate([compact_shape_idx, compact_extra_idx]).astype(int)
-
-                    n_gal = num_galaxy_params
-                    Hmat_canon_full = np.zeros((n_model_compact + n_gal, n_model_compact + n_gal))
-                    Hmat_canon_full[np.ix_(compact_combo_idx, compact_combo_idx)] = (
-                        fish_mat[np.ix_(padded_combo_idx, padded_combo_idx)]
-                    )
-
-                    fisher_inc_canon, fisher_d_canon, fisher_inc_d_canon = galaxy_row[0], galaxy_row[1], galaxy_row[2]
-                    cross_inc = galaxy_row[3:3 + n_model_compact]
-                    cross_d = galaxy_row[3 + max_param_total:3 + max_param_total + n_model_compact]
-
-                    inc_pos, d_pos = n_model_compact, n_model_compact + 1
-                    Hmat_canon_full[compact_combo_idx, inc_pos] = cross_inc
-                    Hmat_canon_full[inc_pos, compact_combo_idx] = cross_inc
-                    Hmat_canon_full[compact_combo_idx, d_pos] = cross_d
-                    Hmat_canon_full[d_pos, compact_combo_idx] = cross_d
-                    Hmat_canon_full[inc_pos, inc_pos] = fisher_inc_canon
-                    Hmat_canon_full[d_pos, d_pos] = fisher_d_canon
-                    Hmat_canon_full[inc_pos, d_pos] = fisher_inc_d_canon
-                    Hmat_canon_full[d_pos, inc_pos] = fisher_inc_d_canon
-
-                    if fit_ml:
-                        # f block, saved after the Inc/D block (test_all_Fisher.galaxy_hessian_len)
-                        k = 3 + 2 * max_param_total
-                        f_pos = n_model_compact + 2
-                        cross_f = galaxy_row[k + 3:k + 3 + n_model_compact]
-                        Hmat_canon_full[compact_combo_idx, f_pos] = cross_f
-                        Hmat_canon_full[f_pos, compact_combo_idx] = cross_f
-                        Hmat_canon_full[f_pos, f_pos] = galaxy_row[k]
-                        Hmat_canon_full[inc_pos, f_pos] = Hmat_canon_full[f_pos, inc_pos] = galaxy_row[k + 1]
-                        Hmat_canon_full[d_pos, f_pos] = Hmat_canon_full[f_pos, d_pos] = galaxy_row[k + 2]
-
-                    Jinv_full = np.eye(n_model_compact + n_gal)
-                    if canonical_nshape > 0:
-                        Jinv_full[:canonical_nshape, :canonical_nshape] = jinv_shape
-
-                    Hmat_row_full_compact = Jinv_full.T @ Hmat_canon_full @ Jinv_full
-
-                    fish_mat_ext = np.zeros((len(p_ext), len(p_ext)))
-                    fish_mat_ext[np.ix_(active_idx_ext, active_idx_ext)] = Hmat_row_full_compact
-                except Exception as e:
-                    print(f"match.py: Hessian transform failed for row {i} ({fcn_i}), "
-                          f"falling back to a fresh Hessian call: {type(e).__name__}: {e}", flush=True)
-                    fish_mat_ext = None
-
-            if fish_mat_ext is None:
-                hessian_template_ext = likelihood.get_loss(
-                    eq_numpy, integrated, value="hessian", include_priors=True,
-                )
-                Hmat_ext_active = hessian_template_ext(
-                    jnp.asarray(p_ext[active_idx_ext], dtype=float), xvar, yvar, yerr_lo, yerr_hi,
-                )
-                fish_mat_ext = np.zeros((len(p_ext), len(p_ext)))
-                fish_mat_ext[np.ix_(active_idx_ext, active_idx_ext)] = np.asarray(Hmat_ext_active, dtype=float)
-
-            loss_template_ext = likelihood.get_loss(
+            loss_template = likelihood.get_loss(
                 eq_numpy, integrated, value="evaluate", include_priors=True,
+                fixed_galaxy_params=tuple(galaxy_vals_joint),
             )
-            chi2_fcn_ext = likelihood.get_wrapped_like(loss_template_ext)
+            chi2_fcn = likelihood.get_wrapped_like(loss_template)
 
-            def fop_ext(theta):
+            def fop(theta):
                 theta = jnp.asarray(theta, dtype=float)
-                return chi2_fcn_ext(theta[active_idx_ext], xvar, yvar, yerr_lo, yerr_hi)
+                return chi2_fcn(theta[active_idx], xvar, yvar, yerr_lo, yerr_hi)
 
-            negloglike_ext_at_p = float(fop_ext(p_ext))
+            fish_flat = np.asarray(all_fish[index, :], dtype=float)
+            fish_mat = flat_upper_to_matrix(fish_flat, max_param_total)
 
-            codelen[i], negloglike_all[i], p_ext_final, Delta_capped_ext = compute_function_codelen(
-                fcn_i, p_ext, fish_mat_ext,
-                shape_idx, extra_idx_ext, active_idx_ext, pad_idx,
-                fop_ext, negloglike_ext_at_p, number_points=10**3,
-                galaxy_idx=galaxy_idx, inc_d_cache=_inc_d_sigma_cache, cache_key=int(index),
-                stats=_fallback_stats,
+            p = np.zeros(max_param_total, dtype=float)
+            jinv_shape = None
+            try:
+                if canonical_nshape > 0:
+                    p_shape, _, jinv_shape = simplifier.convert_params(
+                        shape_fit_joint[:canonical_nshape],
+                        fish_flat,
+                        all_inv_subs_proc[i],
+                        n=max_param_total,
+                    )
+                    p_shape = np.asarray(p_shape, dtype=float).ravel()
+                    n_assign = min(nshape, len(p_shape))
+                    p[:n_assign] = p_shape[:n_assign]
+            except Exception as e:
+                # No zero-padding fallback here -- matching CLASH's own
+                # match.py, which excludes a row outright (there: codelen=inf)
+                # whenever this reparametrization raises, rather than trying to
+                # salvage a partial answer. The most common trigger is
+                # structurally unrecoverable, not a transient glitch: nshape >
+                # canonical_nshape (this row's own function has genuinely more
+                # real shape parameters than the canonical form it's a duplicate
+                # of), which has no valid transform at all -- there's no
+                # legitimate way to fill in parameters the canonical fit never
+                # had. Silently zero-filling those slots (the old behaviour)
+                # gave every such row an identical, fabricated point rather than
+                # a real fit, which is worse than excluding it.
+                print(f"match.py: shape reparametrization failed for row {i} "
+                      f"({fcn_i}): {type(e).__name__}: {e} -- excluding (no valid transform, "
+                      f"matching CLASH's own except-and-exclude behaviour).", flush=True)
+                print(f"  nshape={nshape}  canonical_nshape={canonical_nshape}  "
+                      f"inv_subs={all_inv_subs_proc[i]!r}", flush=True)
+                codelen[i] = np.nan
+                continue
+
+            # simplifier.convert_params can produce nan/inf WITHOUT raising --
+            # e.g. a substitution that divides by a canonical shape symbol
+            # (a0 -> 1/a0, a0 -> a0/a1, ...) evaluated via sympy.lambdify
+            # compiles to plain numpy arithmetic, and numpy does not raise on
+            # 1.0/0.0 or 0.0/0.0 (silently inf/nan, just a RuntimeWarning) --
+            # and test_all_Fisher.py's own snap-to-zero step can legitimately
+            # leave a canonical shape parameter at EXACTLY 0.0, so dividing by
+            # it is a real, reachable case, not a hypothetical one. The
+            # except-and-exclude block above only catches a raised exception;
+            # this catches the silent case, before it ever reaches fop(p) or
+            # the (expensive, and by construction unresolvable) integral
+            # fallback for a parameter whose own ML value is already garbage.
+            if not np.all(np.isfinite(p[shape_idx])):
+                print(f"match.py: shape reparametrization for row {i} ({fcn_i}) produced a "
+                      f"non-finite value with no exception raised -- p={p}, "
+                      f"inv_subs={all_inv_subs_proc[i]!r} -- excluding.", flush=True)
+                codelen[i] = np.nan
+                continue
+
+            # Zero the padding block always.
+            if len(pad_idx) > 0:
+                p[pad_idx] = 0.0
+
+            # Keep any extra parameters (rho0, rs) at the end -- from
+            # shape_fit_joint's own extras (the TRUE joint rho0/rs), not
+            # test_all.py's raw pre-joint saved values.
+            if n_extra > 0 and len(extra_idx) > 0:
+                p[extra_idx] = shape_fit_joint[canonical_nshape:canonical_nshape + n_extra]
+
+            negloglike_all[i] = float(fop(p))
+
+            if not np.isfinite(negloglike_all[i]):
+                codelen[i] = np.nan
+                continue
+
+            num_galaxy_params = getattr(likelihood, "num_galaxy_params", 0)
+            if num_galaxy_params > 0:
+                galaxy_idx = np.arange(max_param_total, max_param_total + num_galaxy_params)
+                extra_idx_ext = np.concatenate([extra_idx, galaxy_idx]).astype(int)
+                active_idx_ext = np.concatenate([shape_idx, extra_idx_ext]).astype(int)
+                p_ext = np.concatenate([p, galaxy_vals_joint])
+
+                # Build this row's own FULL [shape, extra, Inc, D] Hessian via a
+                # cheap linear (Jacobian congruence) transform of the CANONICAL
+                # function's own full joint Hessian (test_all_Fisher's saved
+                # shape+extra block plus the Inc/D block and shape/extra-to-Inc/D
+                # cross terms, both read from derivs_comp{N}.dat -- see all_fish/
+                # all_galaxy_fisher's column split above), instead of a second,
+                # expensive per-row JAX autodiff Hessian call.
+                #
+                # Why this is valid: inv_subs only ever substitutes the SHAPE
+                # symbols (a0..a3) -- it never touches rho0/rs or Inc/D -- so
+                # the full Jacobian relating this row's own [shape,extra,Inc,D]
+                # to the canonical function's is BLOCK-DIAGONAL: jinv_shape on
+                # the shape block, identity everywhere else. A block-diagonal
+                # congruence transform of the full canonical Hessian correctly
+                # propagates cross-terms too (ordinary multivariable chain
+                # rule) -- verified numerically on a toy case with a genuine
+                # rescaling substitution (not just a permutation), reproducing
+                # a fresh row-level Hessian bit-for-bit, shape-Inc cross term
+                # included. Only valid when canonical_nshape == nshape (always
+                # true whenever inv_subs is non-NaN-sentinel, i.e. whenever
+                # this code path is even reached) and when jinv_shape/the saved
+                # galaxy Hessian data are actually available.
+                fish_mat_ext = None
+                n_model_compact = canonical_nshape + n_extra
+                galaxy_row = (
+                    all_galaxy_fisher[index, :]
+                    if all_galaxy_fisher is not None and index < all_galaxy_fisher.shape[0]
+                    else None
+                )
+                if (
+                    galaxy_row is not None
+                    and np.all(np.isfinite(galaxy_row))
+                    and canonical_nshape == nshape
+                    and (canonical_nshape == 0 or jinv_shape is not None)
+                ):
+                    try:
+                        compact_shape_idx = np.arange(canonical_nshape)
+                        compact_extra_idx = np.arange(canonical_nshape, n_model_compact)
+                        padded_shape_idx = np.arange(canonical_nshape)
+                        padded_extra_idx = np.arange(max_fun_params, max_fun_params + n_extra)
+                        padded_combo_idx = np.concatenate([padded_shape_idx, padded_extra_idx]).astype(int)
+                        compact_combo_idx = np.concatenate([compact_shape_idx, compact_extra_idx]).astype(int)
+
+                        n_gal = num_galaxy_params
+                        Hmat_canon_full = np.zeros((n_model_compact + n_gal, n_model_compact + n_gal))
+                        Hmat_canon_full[np.ix_(compact_combo_idx, compact_combo_idx)] = (
+                            fish_mat[np.ix_(padded_combo_idx, padded_combo_idx)]
+                        )
+
+                        fisher_inc_canon, fisher_d_canon, fisher_inc_d_canon = galaxy_row[0], galaxy_row[1], galaxy_row[2]
+                        cross_inc = galaxy_row[3:3 + n_model_compact]
+                        cross_d = galaxy_row[3 + max_param_total:3 + max_param_total + n_model_compact]
+
+                        inc_pos, d_pos = n_model_compact, n_model_compact + 1
+                        Hmat_canon_full[compact_combo_idx, inc_pos] = cross_inc
+                        Hmat_canon_full[inc_pos, compact_combo_idx] = cross_inc
+                        Hmat_canon_full[compact_combo_idx, d_pos] = cross_d
+                        Hmat_canon_full[d_pos, compact_combo_idx] = cross_d
+                        Hmat_canon_full[inc_pos, inc_pos] = fisher_inc_canon
+                        Hmat_canon_full[d_pos, d_pos] = fisher_d_canon
+                        Hmat_canon_full[inc_pos, d_pos] = fisher_inc_d_canon
+                        Hmat_canon_full[d_pos, inc_pos] = fisher_inc_d_canon
+
+                        if fit_ml:
+                            # f block, saved after the Inc/D block (test_all_Fisher.galaxy_hessian_len)
+                            k = 3 + 2 * max_param_total
+                            f_pos = n_model_compact + 2
+                            cross_f = galaxy_row[k + 3:k + 3 + n_model_compact]
+                            Hmat_canon_full[compact_combo_idx, f_pos] = cross_f
+                            Hmat_canon_full[f_pos, compact_combo_idx] = cross_f
+                            Hmat_canon_full[f_pos, f_pos] = galaxy_row[k]
+                            Hmat_canon_full[inc_pos, f_pos] = Hmat_canon_full[f_pos, inc_pos] = galaxy_row[k + 1]
+                            Hmat_canon_full[d_pos, f_pos] = Hmat_canon_full[f_pos, d_pos] = galaxy_row[k + 2]
+
+                        Jinv_full = np.eye(n_model_compact + n_gal)
+                        if canonical_nshape > 0:
+                            Jinv_full[:canonical_nshape, :canonical_nshape] = jinv_shape
+
+                        Hmat_row_full_compact = Jinv_full.T @ Hmat_canon_full @ Jinv_full
+
+                        fish_mat_ext = np.zeros((len(p_ext), len(p_ext)))
+                        fish_mat_ext[np.ix_(active_idx_ext, active_idx_ext)] = Hmat_row_full_compact
+                    except Exception as e:
+                        print(f"match.py: Hessian transform failed for row {i} ({fcn_i}), "
+                              f"falling back to a fresh Hessian call: {type(e).__name__}: {e}", flush=True)
+                        fish_mat_ext = None
+
+                if fish_mat_ext is None:
+                    hessian_template_ext = likelihood.get_loss(
+                        eq_numpy, integrated, value="hessian", include_priors=True,
+                    )
+                    Hmat_ext_active = hessian_template_ext(
+                        jnp.asarray(p_ext[active_idx_ext], dtype=float), xvar, yvar, yerr_lo, yerr_hi,
+                    )
+                    fish_mat_ext = np.zeros((len(p_ext), len(p_ext)))
+                    fish_mat_ext[np.ix_(active_idx_ext, active_idx_ext)] = np.asarray(Hmat_ext_active, dtype=float)
+
+                loss_template_ext = likelihood.get_loss(
+                    eq_numpy, integrated, value="evaluate", include_priors=True,
+                )
+                chi2_fcn_ext = likelihood.get_wrapped_like(loss_template_ext)
+
+                def fop_ext(theta):
+                    theta = jnp.asarray(theta, dtype=float)
+                    return chi2_fcn_ext(theta[active_idx_ext], xvar, yvar, yerr_lo, yerr_hi)
+
+                negloglike_ext_at_p = float(fop_ext(p_ext))
+
+                codelen[i], negloglike_all[i], p_ext_final, Delta_capped_ext = compute_function_codelen(
+                    fcn_i, p_ext, fish_mat_ext,
+                    shape_idx, extra_idx_ext, active_idx_ext, pad_idx,
+                    fop_ext, negloglike_ext_at_p, number_points=10**3,
+                    galaxy_idx=galaxy_idx, inc_d_cache=_inc_d_sigma_cache, cache_key=int(index),
+                    stats=_fallback_stats,
+                )
+                p = p_ext_final[:max_param_total]
+                Delta_capped = Delta_capped_ext[:max_param_total]
+            else:
+                codelen[i], negloglike_all[i], p, Delta_capped = compute_function_codelen(
+                    fcn_i, p, fish_mat,
+                    shape_idx, extra_idx, active_idx, pad_idx,
+                    fop, negloglike_all[i], number_points=10**3,
+                    stats=_fallback_stats,
+                )
+
+            params[i, :] = p
+            Deltas[i, :] = Delta_capped
+
+            _full_result_cache[full_cache_key] = (
+                float(codelen[i]), float(negloglike_all[i]),
+                np.array(p, dtype=float), np.array(Delta_capped, dtype=float),
             )
-            p = p_ext_final[:max_param_total]
-            Delta_capped = Delta_capped_ext[:max_param_total]
-        else:
-            codelen[i], negloglike_all[i], p, Delta_capped = compute_function_codelen(
-                fcn_i, p, fish_mat,
-                shape_idx, extra_idx, active_idx, pad_idx,
-                fop, negloglike_all[i], number_points=10**3,
-                stats=_fallback_stats,
-            )
-
-        params[i, :] = p
-        Deltas[i, :] = Delta_capped
-
-        _full_result_cache[full_cache_key] = (
-            float(codelen[i]), float(negloglike_all[i]),
-            np.array(p, dtype=float), np.array(Delta_capped, dtype=float),
-        )
+        except Exception as e:
+            # Same treatment as a failed fit (codelen = nan, skipped by combine_DL.py);
+            # counted, and the stage fails if too many rows raise.
+            print(f"WARNING: match row {data_start + i} ({fcn_i.strip()!r}) raised "
+                  f"{type(e).__name__}: {e} -- recording codelen = nan", flush=True)
+            n_raised += 1
+            codelen[i] = np.nan
 
     print(f"rank {rank}: {_fallback_stats['n_integral_fallback']} of {len(fcn_list_proc)} rows "
           f"hit the integral fallback (get_sigma_from_integral) for at least one parameter", flush=True)
@@ -1126,29 +1141,18 @@ def main(comp, likelihood, tmax=5, print_frequency=1000, try_integration=False,
     )
     out_arr = np.transpose(out_arr)
 
-    np.savetxt(
-        likelihood.temp_dir + "/codelen_matches_" + str(comp) + out_suffix + "_" + str(rank) + ".dat",
-        out_arr,
-        fmt="%.7e",
-    )
+    part = likelihood.temp_dir + "/codelen_matches_" + str(comp) + out_suffix + "_" + str(rank) + ".dat"
+    np.savetxt(part + ".tmp", out_arr, fmt="%.7e")
+    os.replace(part + ".tmp", part)
 
     comm.Barrier()
 
-    if rank == 0:
-        string = (
-            "cat `find "
-            + likelihood.temp_dir
-            + '/ -name "codelen_matches_'
-            + str(comp) + out_suffix
-            + '_*.dat" | sort -V` > '
-            + likelihood.out_dir
-            + "/codelen_matches_comp"
-            + str(comp) + out_suffix
-            + ".dat"
-        )
-        os.system(string)
-        string = "rm " + likelihood.temp_dir + "/codelen_matches_" + str(comp) + out_suffix + "_*.dat"
-        os.system(string)
+    # MPI/serial run: rank 0 merges now. Independent blocks are merged later by
+    # parallel.merge_match (run_esr_mightee.py --stage merge-match).
+    if MERGE_AT_STAGE_END:
+        merge_parts(likelihood.temp_dir, "codelen_matches_" + str(comp) + out_suffix + "_{}.dat", size,
+                    likelihood.out_dir + "/codelen_matches_comp" + str(comp) + out_suffix + ".dat")
 
+    check_failures("match", n_raised, n_tried)
     comm.Barrier()
     return

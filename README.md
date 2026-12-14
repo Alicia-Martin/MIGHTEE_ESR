@@ -123,9 +123,38 @@ Options:
   from the files already written.
 
 The fitting stage saves a checkpoint every 200 functions per MPI rank. A job resubmitted
-with the same number of cores resumes from the last checkpoint. Functions already
-present, with identical text, at a lower complexity are not refitted
-(`ESR_SKIP_PREVIOUS=0` turns this off).
+with the same number of cores resumes from the last checkpoint. Each finished stage
+leaves a marker (`.done_<stage>_comp<N>` in the output folder), so a resubmitted job
+skips the stages that already finished; `--rerun` (or `RERUN=1`) starts the galaxy from
+scratch. Functions already present, with identical text, at a lower complexity are not
+refitted (`ESR_SKIP_PREVIOUS=0` turns this off).
+
+### Many galaxies on a cluster: the task pool
+
+At high complexity one job per galaxy is slow (comp 9: 28,465 functions and 772,515
+rewrites per galaxy) and uses at most one core per galaxy. `submit_mightee_pool_glamdring.sh`
+splits every galaxy into blocks and runs them on as many single-core workers as the
+cluster gives:
+
+```bash
+ESR_FUNCTION_LIBRARY_DIR=/path/to/function_library/core_maths PYTHON_BIN=$(which python3) \
+COMP=9 USE_PHYSICAL_SCALE=0 FIT_ML=1 RUN_NAME=mightee WORKERS=200 \
+    bash submit_mightee_pool_glamdring.sh
+```
+
+- Per galaxy: fit blocks (test_all + Fisher on ~1000 unique functions each), a merge,
+  match blocks (~20,000 rewrites each), and a final merge + combine_DL. The outputs are
+  the same files in the same folders as a one-job-per-galaxy run.
+- Workers (a Slurm array, one core each) claim the next task whose inputs are ready, so
+  the run starts on whatever cores are free and speeds up as more free up.
+- To resume, or to add workers while others run, run the same command again: finished
+  tasks are skipped, tasks of killed or preempted workers are taken over after 15 min,
+  and an interrupted fit block resumes from its checkpoint, with any number of workers.
+- Progress: `python mightee_pool.py status --pool fitting/pools/<run>_comp<N>_<rhoTag>`;
+  each task's log is in that folder's `logs/`.
+- The same blocks can be run by hand: `run_esr_mightee.py ... --stage fit --block k
+  --nblocks K`, then `--stage merge-fit --nblocks K`, `--stage match --block k --nblocks M`
+  and `--stage merge-match --nblocks M` (see `run_esr_mightee.py --help`).
 
 Results are written to `fitting/output/output_<run>/<galaxy>/comp<N>/`. The final
 ranking is in `results_pretty_<N>.txt`.

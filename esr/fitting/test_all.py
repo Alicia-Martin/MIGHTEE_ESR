@@ -15,21 +15,9 @@ import time
 import os
 import sys
 
-try:
-    import mpi4py.MPI as MPI
-    comm = MPI.COMM_WORLD
-    rank = comm.Get_rank()
-    size = comm.Get_size()
-except ImportError:
-    # optimise_fun_direct_nm (and the helpers around it) never touch
-    # comm/rank/size -- only get_functions() and main() do, and both are
-    # only ever called on a cluster where mpi4py is installed. This fallback
-    # just lets the module (and optimise_fun_direct_nm specifically) be
-    # imported standalone, e.g. from validate_fit.py, on a machine without
-    # mpi4py/MPI.
-    comm = None
-    rank = 0
-    size = 1
+# MPI rank/size, or this process's block of an independent split (see parallel.py).
+from esr.fitting.parallel import (comm, rank, size, MERGE_AT_STAGE_END, block_range, merge_parts,
+                                  check_failures)
 
 
 # The shared function library has literal zoo/nan/oo/-oo tokens baked into
@@ -140,33 +128,24 @@ def get_functions(comp, likelihood, unique=True):
     if comp >= 8:
         sys.setrecursionlimit(2000 + 500 * (comp - 8))
 
-    if rank == 0:
-        for dirname in [likelihood.base_out_dir, likelihood.out_dir, likelihood.temp_dir]:
-            if not os.path.isdir(dirname):
-                print("Making dir:", dirname)
-                os.makedirs(dirname, exist_ok=True)
+    # Every process (independent blocks have no rank 0 to wait for); exist_ok is race-safe.
+    for dirname in [likelihood.base_out_dir, likelihood.out_dir, likelihood.temp_dir]:
+        os.makedirs(dirname, exist_ok=True)
     comm.Barrier()
 
     if rank == 0:
-        print("Number of cores:", size, flush=True)
+        print("Number of cores (or blocks):", size, flush=True)
 
     with open(unifn_file, "r") as f:
         fcn_list = f.readlines()
 
-    nLs = int(np.ceil(len(fcn_list) / float(size)))
-    while nLs * (size - 1) > len(fcn_list):
-        if rank == 0:
-            print("Correcting for many cores.", flush=True)
-        nLs -= 1
+    # Balanced contiguous blocks (sizes differ by at most one). With one core this is
+    # the whole list, as before.
+    data_start, data_end = block_range(len(fcn_list), rank, size)
 
     if rank == 0:
         print("Total number of functions:", len(fcn_list), flush=True)
-        print("Number of test points per proc:", nLs, flush=True)
-
-    data_start = rank * nLs
-    data_end = (rank + 1) * nLs
-    if rank == size - 1:
-        data_end = len(fcn_list)
+        print("Number of test points per proc:", data_end - data_start, flush=True)
 
     return fcn_list[data_start:data_end], data_start, data_end
 
@@ -950,6 +929,11 @@ CHECKPOINT_EVERY = int(os.environ.get("ESR_CHECKPOINT_EVERY", 200))
 # >1 scales DIRECT's budget, the number of starts and the Nelder-Mead iteration caps.
 OPT_SCALE = float(os.environ.get("ESR_OPT_SCALE", "1"))
 CLEAR_JAX_CACHES = os.environ.get("ESR_CLEAR_JAX_CACHES", "1") != "0"
+# Clear every this many functions, not after each one: clear_caches also drops JAX's
+# cache of compiled single operations, which the eager code (check_fit_plausibility,
+# parameter handling) reuses across functions -- clearing after every function made
+# those recompile each time (~40 compiles per function). Results are unaffected.
+CLEAR_JAX_EVERY = int(os.environ.get("ESR_CLEAR_JAX_EVERY", "50"))
 SKIP_PREVIOUS_EQNS = os.environ.get("ESR_SKIP_PREVIOUS", "1") != "0"
 
 
@@ -1086,32 +1070,19 @@ def main(comp, likelihood, tmax=90, pmin=-6, pmax=10, print_frequency=50,
 
     fcn_list_proc, _, _ = get_functions(comp, likelihood)
 
-    if rank == 0:
-        previous_unifn_list = []
-        if comp > 1:
-            for compl in range(1, comp):
-                unifn_file_i = likelihood.fn_dir + "/compl_%i/unique_equations_%i.txt" % (compl, compl)
-                with open(unifn_file_i, "r") as f:
-                    fcn_list_i = f.readlines()
-                previous_unifn_list += fcn_list_i
-        previous_unifn_list = np.array(previous_unifn_list)
-        np.savetxt(
-            likelihood.fn_dir + "/compl_" + str(comp) + "/previous_eqns_" + str(comp) + ".txt",
-            previous_unifn_list,
-            fmt="%s",
-        )
-    comm.Barrier()
-
     # Skip functions already seen at a lower complexity: an exact text match
-    # against previous_eqns_{comp}.txt. Their lower-comp copy has a shorter
-    # tree and the same likelihood, so it always has the smaller DL; refitting
-    # them only costs time (17% of comp 9, 28% of comp 8). Recorded as
-    # chi2=inf, which test_all_Fisher.py, match.py and combine_DL.py skip.
-    # ESR_SKIP_PREVIOUS=0 turns it off.
+    # against the unique functions of complexities 1..comp-1. Their lower-comp
+    # copy has a shorter tree and the same likelihood, so it always has the
+    # smaller DL; refitting them only costs time (17% of comp 9, 28% of comp 8).
+    # Recorded as chi2=inf, which test_all_Fisher.py, match.py and combine_DL.py
+    # skip. ESR_SKIP_PREVIOUS=0 turns it off. Built in memory by every process:
+    # the old previous_eqns_{comp}.txt was rewritten in the shared library by
+    # every job, so concurrent jobs could read a half-written file.
     previous_fns = set()
     if comp > 1 and SKIP_PREVIOUS_EQNS:
-        with open(likelihood.fn_dir + "/compl_" + str(comp) + "/previous_eqns_" + str(comp) + ".txt") as f:
-            previous_fns = {line.replace("\n", "").replace("'", "").strip() for line in f}
+        for compl in range(1, comp):
+            with open(likelihood.fn_dir + "/compl_%i/unique_equations_%i.txt" % (compl, compl)) as f:
+                previous_fns |= {line.replace("\n", "").replace("'", "").strip() for line in f}
         previous_fns.discard("")
     n_skipped_previous = 0
 
@@ -1144,7 +1115,13 @@ def main(comp, likelihood, tmax=90, pmin=-6, pmax=10, print_frequency=50,
     # The checkpoint is deleted once the final per-rank file is written.
     ckpt_path = os.path.join(likelihood.temp_dir, f"ckpt_comp{comp}_rank{rank}of{size}.npz")
     import hashlib  # not hash(): str hashes are randomised per process
-    fcn_key = hashlib.md5("\n".join(s.strip() for s in fcn_list_proc).encode()).hexdigest() \
+    # Key on the functions AND the fit settings, so a checkpoint from a run with
+    # different settings is not resumed into this one.
+    settings = (f"{tmax}|{pmin}|{pmax}|{try_integration}|{log_opt}|{Niter_params}|{Nconv_params}|"
+                f"{method}|{getattr(likelihood, 'fit_ml', False)}|"
+                f"{getattr(likelihood, 'use_physical_scale', False)}|{SKIP_PREVIOUS_EQNS}|"
+                f"{OPT_SCALE}|mass_integral.py")   # enclosed-mass scheme: checkpoints from the old logr/linear schemes are not resumed
+    fcn_key = hashlib.md5(("\n".join(s.strip() for s in fcn_list_proc) + settings).encode()).hexdigest() \
         + f"_{len(fcn_list_proc)}"
     start_i = 0
     if os.path.exists(ckpt_path):
@@ -1170,6 +1147,7 @@ def main(comp, likelihood, tmax=90, pmin=-6, pmax=10, print_frequency=50,
                  niter=Niter_opt, times=times, flagged=np.array(flagged_rows + [""], dtype=str))
         os.replace(tmp, ckpt_path)
 
+    n_raised = 0  # rows that raised in this process (not counting resumed rows)
     for i in range(start_i, len(fcn_list_proc)):
         if rank == 0 and ((i == 0) or ((i + 1) % print_frequency == 0)):
             print(f"{i + 1} of {len(fcn_list_proc)}", flush=True)
@@ -1229,6 +1207,7 @@ def main(comp, likelihood, tmax=90, pmin=-6, pmax=10, print_frequency=50,
                 print(f"WARNING: function {i} ({fcn_list_proc[i].strip()!r}) raised "
                       f"{type(e).__name__}: {e} -- recording as unfittable (chi2=nan).",
                       flush=True)
+                n_raised += 1
                 chi2[i] = np.nan
                 j, count_lowest = 0, 0
                 flag_reason = ""
@@ -1259,9 +1238,9 @@ def main(comp, likelihood, tmax=90, pmin=-6, pmax=10, print_frequency=50,
 
         # Every function builds its own jax.jit programs, and JAX keeps every
         # compiled program in a process-wide cache: over ~28k comp-9
-        # functions that grows until the job is OOM-killed. Nothing compiled
-        # for one function is reused by the next, so clearing it costs nothing.
-        if CLEAR_JAX_CACHES and hasattr(jax, "clear_caches"):
+        # functions that grows until the job is OOM-killed. Cleared every
+        # CLEAR_JAX_EVERY functions (see its comment).
+        if CLEAR_JAX_CACHES and hasattr(jax, "clear_caches") and (i + 1) % CLEAR_JAX_EVERY == 0:
             jax.clear_caches()
         if (i + 1) % CHECKPOINT_EVERY == 0:
             _save_checkpoint(i + 1)
@@ -1280,60 +1259,31 @@ def main(comp, likelihood, tmax=90, pmin=-6, pmax=10, print_frequency=50,
     )
     out_arr = np.transpose(out_arr)
 
-    np.savetxt(
-        likelihood.temp_dir + "/chi2_comp" + str(comp) + "weights_" + str(rank) + ".dat",
-        out_arr,
-        fmt="%.17e",  # all digits: match.py recomputes -logL from these
-    )
+    # Per-rank/per-block file, written atomically (a kill mid-write must not leave a
+    # short file that a later merge would accept). All digits: match.py recomputes
+    # -logL from these.
+    part = likelihood.temp_dir + "/chi2_comp" + str(comp) + "weights_" + str(rank) + ".dat"
+    np.savetxt(part + ".tmp", out_arr, fmt="%.17e")
+    os.replace(part + ".tmp", part)
+    # Plausibility-flag list (check_fit_plausibility, above), in its own file so it
+    # never touches the format test_all_Fisher.py/match.py parse. Written by every
+    # rank (even if empty) so the merge sees every part.
+    with open(likelihood.temp_dir + "/flagged_comp" + str(comp) + "_" + str(rank) + ".dat", "w") as f:
+        for row in flagged_rows:
+            f.write(row + "\n")
     if os.path.exists(ckpt_path):
         os.remove(ckpt_path)
 
     comm.Barrier()
 
-    if rank == 0:
-        string = (
-            "cat `find "
-            + likelihood.temp_dir
-            + '/ -name "chi2_comp'
-            + str(comp)
-            + 'weights_*.dat" | sort -V` > '
-            + likelihood.out_dir
-            + "/negloglike_comp"
-            + str(comp)
-            + ".dat"
-        )
-        os.system(string)
-        string = "rm " + likelihood.temp_dir + "/chi2_comp" + str(comp) + "weights_*.dat"
-        os.system(string)
+    # MPI/serial run: rank 0 merges now. Independent blocks are merged later by
+    # parallel.merge_fit (run_esr_mightee.py --stage merge-fit).
+    if MERGE_AT_STAGE_END:
+        merge_parts(likelihood.temp_dir, "chi2_comp" + str(comp) + "weights_{}.dat", size,
+                    likelihood.out_dir + "/negloglike_comp" + str(comp) + ".dat")
+        merge_parts(likelihood.temp_dir, "flagged_comp" + str(comp) + "_{}.dat", size,
+                    likelihood.out_dir + "/flagged_comp" + str(comp) + ".dat")
 
-    comm.Barrier()
-
-    # Plausibility-flag list (check_fit_plausibility, above) -- same
-    # per-rank-write-then-rank-0-concatenate pattern as negloglike_comp
-    # above, into its own file so it never touches the existing format
-    # test_all_Fisher.py/match.py already parse. Written every rank (even
-    # if empty) so the find/cat/sort below behaves uniformly.
-    with open(likelihood.temp_dir + "/flagged_comp" + str(comp) + "_" + str(rank) + ".dat", "w") as f:
-        for row in flagged_rows:
-            f.write(row + "\n")
-
-    comm.Barrier()
-
-    if rank == 0:
-        string = (
-            "cat `find "
-            + likelihood.temp_dir
-            + '/ -name "flagged_comp'
-            + str(comp)
-            + '_*.dat" | sort -V` > '
-            + likelihood.out_dir
-            + "/flagged_comp"
-            + str(comp)
-            + ".dat"
-        )
-        os.system(string)
-        string = "rm " + likelihood.temp_dir + "/flagged_comp" + str(comp) + "_*.dat"
-        os.system(string)
-
+    check_failures("test_all", n_raised, len(fcn_list_proc) - start_i)
     comm.Barrier()
     return chi2
