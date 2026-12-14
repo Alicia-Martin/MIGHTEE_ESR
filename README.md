@@ -62,6 +62,13 @@ Further analysis:
 - `positivity_check.py`, `physical_all_local.py`, `apply_physical_all_local.py`: check that the
   fitted densities are non-negative and finite at every radius, re-fit those that are not, and
   rebuild the tables.
+- `esr/fitting/mass_integral.py`: enclosed mass (Simpson in ln r from 1e-40 r_1, Richardson extrapolation,
+  analytic power-law inner tail; rejects divergent or unresolved masses) and the physical-density rule, shared
+  by the per-galaxy fitter and the re-fit code.
+- `mass_integral_check.py`, `check_all_functions.py`: enclosed-mass error and physical check of the table fits
+  and of every unique function in every galaxy; list the (function, galaxy) pairs to re-fit.
+- `optimiser_stage_test.py`: does an extra Levenberg-Marquardt stage improve the production fits, on a random
+  sample of the library.
 - `check_saved_params.py`, `redo_rounding.py`: find and redo fits whose saved parameters do not
   reproduce their -logL.
 - `mightee_masses.py`: halo masses (r200, M200) from the ESR functions, weighted by DL.

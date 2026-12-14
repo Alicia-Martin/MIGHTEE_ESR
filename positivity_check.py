@@ -24,8 +24,13 @@ JUMP = 5.0
 BAD_FIELDS = ["comp", "function", "galaxy", "source", "verdict", "first_bad_x"]
 
 
+def nparam(fcn):
+    """number of shape parameters as the fits count them: highest index + 1 ('a1*x' -> 2)"""
+    return max((int(i) + 1 for i in re.findall(r"a(\d+)", fcn)), default=0)
+
+
 def make_f(fcn):
-    n = len(set(re.findall(r"a(\d+)", fcn)))
+    n = nparam(fcn)
     x, a = sp.Symbol("x", positive=True), sp.symbols(f"a0:{max(n, 1)}", real=True)
     loc = {"x": x, "Abs": sp.Abs, "pow": sp.Pow, **{f"a{i}": a[i] for i in range(n)}}
     return n, sp.lambdify([x, *a[:n]], sp.sympify(fcn, locals=loc), "numpy")
@@ -76,7 +81,7 @@ def read_fits(data_dir, run, comp, rowmap, galaxies):
             for i, line in enumerate(itertools.islice(fh, max(want) + 1)):
                 if i in want:
                     s = want[i]
-                    n = len(set(re.findall(r"a(\d+)", s)))
+                    n = nparam(s)
                     x = np.array(line.split(), float)
                     out[(s, g)] = dict(nll=x[0], codelen=x[1], p=np.r_[x[3:3 + n], x[3 + mpt - 2:3 + mpt], x[b:b + 3]])
     return out

@@ -19,6 +19,7 @@ from esr.fitting.likelihood import Likelihood
 from esr.generation.simplifier import time_limit
 from esr.fitting.sympy_symbols import *
 import esr.generation.simplifier as simplifier
+import esr.fitting.mass_integral as mi
 
 
 # Fiducial flat LambdaCDM cosmology used (a) to convert Radius_arcsec -> kpc
@@ -199,6 +200,23 @@ class MIGHTEELikelihood(Likelihood):
         avg = 0.5 * (y[1:] + y[:-1])
         cum = jnp.cumsum(dx * avg)
         return jnp.concatenate([jnp.array([0.0], dtype=y.dtype), cum])
+
+    def _mass_grid_for(self, x):
+        """(r grid, W, W2, tail) of mass_integral.mass_grid for the radii x: cached for the data radii (also when x is a
+        traced array inside jit, which must then be the data radii); built on the fly for other concrete radii (plots)"""
+        if not hasattr(self, "_mgrid"):   # numpy arrays (jnp arrays created inside a jit trace would leak)
+            self._mgrid = mi.mass_grid(np.asarray(self.xvar, float))
+        try:
+            xa = np.asarray(x, float)
+        except Exception:   # tracer
+            if tuple(jnp.shape(x)) != tuple(self.xvar.shape):
+                raise ValueError("inside jit get_pred can only be evaluated at the data radii")
+            return self._mgrid
+        if xa.shape == tuple(self.xvar.shape) and np.array_equal(xa, np.asarray(self.xvar)):
+            return self._mgrid
+        if np.any(xa <= 0) or np.any(np.diff(xa) <= 0):
+            raise ValueError("get_pred: radii must be positive and strictly increasing")
+        return mi.mass_grid(xa)
 
     def add_points(
         self,
@@ -691,22 +709,15 @@ class MIGHTEELikelihood(Likelihood):
                 mass = rho0 * rs**3 * F_u
 
             else:
-                # Numerical integration on a denser grid in physical radius r
-                r_dense = self.extended_R if D is None else self.extended_R * (D / self.distance_true)
-                u_dense = r_dense / rs_safe
-
-                if nshape == 0:
-                    f_dense = eq_numpy(u_dense)
-                else:
-                    f_dense = eq_numpy(u_dense, *shape_params)
-
-                rho_dense = rho0 * jnp.asarray(f_dense, dtype=jnp.float64)
-
-                integrand = 4.0 * jnp.pi * r_dense**2 * rho_dense
-                mass_dense = self._cumtrapz_jax(integrand, r_dense)
-
-                # Interpolate back to observed radii
-                mass = jnp.interp(r_obs, r_dense, mass_dense)
+                # Numerical integration (mass_integral.py): Simpson in ln r on a log grid from 1e-40 r_1,
+                # Richardson, analytic power-law tail below 1e-40 r_1; inf if the mass diverges (inner slope <= -3), is not
+                # resolved or f is not finite on the grid.
+                # Integrated for rho0 = 1 and multiplied afterwards (rho0 can be ~1e160).
+                rg, W, W2, _ = self._mass_grid_for(x)
+                r_dense = rg if D is None else rg * (D / self.distance_true)
+                f_dense = eq_numpy(r_dense / rs_safe) if nshape == 0 else eq_numpy(r_dense / rs_safe, *shape_params)
+                f_dense = jnp.broadcast_to(jnp.asarray(f_dense, dtype=jnp.float64), r_dense.shape)
+                mass = rho0 * mi.enclosed_mass(f_dense, W, W2, r_dense)
 
             mass = jnp.where(valid_scale, mass, jnp.inf)
 
@@ -719,19 +730,11 @@ class MIGHTEELikelihood(Likelihood):
                     mass = eq_numpy(r_obs, *a) - eq_numpy(0.0, *a)
 
             else:
-                r_dense = self.extended_R if D is None else self.extended_R * (D / self.distance_true)
-
-                if len(a) == 0:
-                    rho_dense = eq_numpy(r_dense)
-                else:
-                    rho_dense = eq_numpy(r_dense, *a)
-
-                rho_dense = jnp.asarray(rho_dense, dtype=jnp.float64)
-                integrand = 4.0 * jnp.pi * r_dense**2 * rho_dense
-                mass_dense = self._cumtrapz_jax(integrand, r_dense)
-
-                # Interpolate back to the observed radii
-                mass = jnp.interp(r_obs, r_dense, mass_dense)
+                rg, W, W2, _ = self._mass_grid_for(x)
+                r_dense = rg if D is None else rg * (D / self.distance_true)
+                rho_dense = eq_numpy(r_dense) if len(a) == 0 else eq_numpy(r_dense, *a)
+                rho_dense = jnp.broadcast_to(jnp.asarray(rho_dense, dtype=jnp.float64), r_dense.shape)
+                mass = mi.enclosed_mass(rho_dense, W, W2, r_dense)
 
         dm_term = jnp.where(r_obs_safe > 0, self.G * mass / r_obs_safe, 0.0)
 
@@ -841,6 +844,10 @@ class MIGHTEELikelihood(Likelihood):
                 caller that doesn't pass it.
         """
 
+        # Physical density (mass_integral.physical): f(x) >= 0, defined and no pole / blow-up for every
+        # x = r/rs in [1e-8, 1e30], and rho finite and >= 0 on the mass grid (down to 1e-40 r_1).
+        xg = jnp.asarray(mi.XG)
+
         def check_density(params, eq_diff, r):
             r = jnp.asarray(r, dtype=jnp.float64)
             params = jnp.atleast_1d(params)
@@ -858,24 +865,19 @@ class MIGHTEELikelihood(Likelihood):
                     (rs > 0)
                 )
 
-                u = r / rs
-
-                if nshape == 0:
-                    f = eq_diff(u)
-                else:
-                    f = eq_diff(u, *shape_params)
-
-                rho = rho0 * jnp.asarray(f, dtype=jnp.float64)
-                ok = valid_scale & jnp.all(jnp.isfinite(rho) & (rho >= 0))
+                u = r / jnp.where(rs > 0, rs, 1.0)
+                f = eq_diff(u) if nshape == 0 else eq_diff(u, *shape_params)
+                f = jnp.asarray(f, dtype=jnp.float64)
+                fx = eq_diff(xg) if nshape == 0 else eq_diff(xg, *shape_params)
+                ok = (valid_scale & jnp.all(jnp.isfinite(f) & (f >= 0))
+                      & mi.physical(jnp.broadcast_to(jnp.asarray(fx, dtype=jnp.float64), xg.shape)))
 
             else:
-                if len(params) == 0:
-                    rho = eq_diff(r)
-                else:
-                    rho = eq_diff(r, *params)
-
+                rho = eq_diff(r) if len(params) == 0 else eq_diff(r, *params)
                 rho = jnp.asarray(rho, dtype=jnp.float64)
-                ok = jnp.all(jnp.isfinite(rho) & (rho >= 0))
+                fx = eq_diff(xg) if len(params) == 0 else eq_diff(xg, *params)
+                ok = (jnp.all(jnp.isfinite(rho) & (rho >= 0))
+                      & mi.physical(jnp.broadcast_to(jnp.asarray(fx, dtype=jnp.float64), xg.shape)))
 
             return jnp.where(ok, 0.0, jnp.inf)
 
@@ -908,11 +910,10 @@ class MIGHTEELikelihood(Likelihood):
                     Inc = None
                     f_ml = None
 
-            # Use denser grid for the density positivity check when available,
-            # rescaled by D the same way get_pred rescales it internally.
+            # Density check on the mass grid, rescaled by D the same way get_pred rescales it internally.
             # (Inc doesn't affect physical radius, only velocity amplitude, so
             # it plays no role in this density check.)
-            r_check = self.extended_R if hasattr(self, "extended_R") else xvar
+            r_check = self._mass_grid_for(xvar)[0]
             if D is not None:
                 r_check = r_check * (D / self.distance_true)
             density_penalty = check_density(model_params, self.eq_diff, r_check)

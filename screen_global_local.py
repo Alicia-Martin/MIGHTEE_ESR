@@ -31,7 +31,8 @@ from combine_all_galaxies import galaxy_out_dir, max_param_total, resolve_fn_dir
 
 
 def n_shape_params(fcn):
-    return len(set(re.findall(r"a(\d+)", fcn)))
+    """highest a<i> index + 1, as the fits count them: 'a1*(x - 1)' has 2"""
+    return max((int(i) + 1 for i in re.findall(r"a(\d+)", fcn)), default=0)
 
 
 def pow_args(s):

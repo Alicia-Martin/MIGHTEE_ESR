@@ -30,9 +30,8 @@ FIELDS = ["comp", "row", "function", "global_idx", "global_values", "DL_mixed", 
           "global_floored", "global_integral_fallback", "seconds", "starts"]
 BADGAL = 1e4   # -logL of a galaxy with no valid point, so that the search can still move
 # --physical: rho(r) = rho0 f(r/rs) must be >= 0 and must not blow up at ANY radius, not only on the data grid.
-# Same grid and rule as positivity_check.py: f >= 0, defined, and log f never rises by more than JUMP in one step.
-XG = np.logspace(-8, 30, 3801)
-JUMP = 5.0
+# The enclosed mass and the physical rule are in esr/fitting/mass_integral.py, shared with the per-galaxy fitter.
+from esr.fitting.mass_integral import SEGS, HDATA, RESOLVED, XG, JUMP, simpson, mass_grid, enclosed_mass, physical
 
 
 class Data:
@@ -45,20 +44,23 @@ class Data:
         self.const = np.array([ln(k, k.inc_true, k.inc_true, k.e_inc, 90.0) + ln(k, k.distance_true, k.distance_true, k.e_d, np.inf)
                                + ln(k, 1.0, 1.0, k.sigma_frac_ml, np.inf) for k in LK])
         ng = np.array([len(k.extended_R) for k in LK])
+        npt = np.array([len(k.xvar) for k in LK])
+        grids = [mass_grid(np.asarray(k.xvar, float)) for k in LK]
         pad = lambda a, L, v: np.concatenate([np.asarray(a, float), np.full(L - len(a), v)])
         self.buckets = []
-        for lo, hi in ((0, 64), (64, 128), (128, 512), (512, 10**9)):
-            ii = np.where((ng > lo) & (ng <= hi))[0]
+        for lo, hi in ((0, 2), (2, 5), (5, 10), (10, 20), (20, 10**9)):     # by number of data points (grid size)
+            ii = np.where((npt > lo) & (npt <= hi))[0]
             if not len(ii):
                 continue
-            n, m = ng[ii].max(), max(len(LK[i].xvar) for i in ii)
-            d = {q: [] for q in "R ix v lo hi vb2 vs2 mask inc ei D ed sf sc const".split()}
+            n, m = max(len(grids[i][0]) for i in ii), npt[ii].max()
+            d = {q: [] for q in "R W W2 tail Ro v lo hi vb2 vs2 mask inc ei D ed sf sc const".split()}
             for i in ii:
-                k, R = LK[i], np.asarray(LK[i].extended_R)
+                k, (R, W, W2, tail) = LK[i], grids[i]
                 M, sc = len(k.xvar), np.sin(np.deg2rad(k.inc_true))
-                ix = np.searchsorted(R, np.asarray(k.xvar) * (1 - 1e-13))
-                assert np.allclose(R[ix], k.xvar, rtol=1e-12)
-                for q, v in dict(R=pad(R, n, R[-1]), ix=np.r_[ix, np.zeros(m - M, int)], v=pad(k.yvar * sc, m, 0),
+                assert np.all(np.diff(k.xvar) >= 0) and k.xvar[0] > 0
+                Wp, W2p = np.zeros((m, n)), np.zeros((m, n))
+                Wp[:M, :len(R)], W2p[:M, :len(R)] = W, W2
+                for q, v in dict(R=pad(R, n, R[-1]), W=Wp, W2=W2p, tail=pad(tail, n, 0), Ro=pad(k.xvar, m, 1), v=pad(k.yvar * sc, m, 0),
                                  lo=pad(k.yerr_lo * sc, m, 1), hi=pad(k.yerr_hi * sc, m, 1), vb2=pad(k.v_bar**2, m, 1),
                                  vs2=pad(k.v_star**2, m, 0), mask=pad(np.ones(M), m, 0), inc=k.inc_true, ei=k.e_inc,
                                  D=k.distance_true, ed=k.e_d / k.distance_true, sf=k.sigma_frac_ml, sc=sc,
@@ -66,7 +68,6 @@ class Data:
                     d[q].append(v)
             self.buckets.append((ii, {q: jnp.asarray(np.array(v)) for q, v in d.items()}))
         # subset for the first look at each random value: >= 5 points and a short grid (~38 galaxies)
-        npt = np.array([len(k.xvar) for k in LK])
         self.quick = []
         for ii, dat in self.buckets:
             s = np.where((npt[ii] >= 5) & (ng[ii] <= 512))[0]
@@ -93,15 +94,12 @@ class Candidate:
         xg = jnp.asarray(XG)
 
         def phys(a):   # f >= 0, defined and no pole / blow-up for every x > 0
-            f = jnp.broadcast_to(jnp.asarray(fn(xg, *a), float), xg.shape)
-            return jnp.all(f >= 0) & ~jnp.any(jnp.isnan(f)) & ~jnp.any((jnp.diff(jnp.log(f)) > JUMP) & (f[:-1] > 0))   # step from an exact 0 = rounding, not a pole
+            return physical(jnp.broadcast_to(jnp.asarray(fn(xg, *a), float), xg.shape))
 
-        def dm1(a, rs, d, dat):   # v_DM^2 for rho0 = 1
+        def dm1(a, rs, d, dat):   # v_DM^2 for rho0 = 1 (inf if the mass diverges or is not resolved), f on the grid
             r = dat["R"] * d
             f = jnp.broadcast_to(jnp.asarray(fn(r / rs, *a), float), r.shape)
-            y = 4 * jnp.pi * r**2 * f
-            c = jnp.concatenate([jnp.zeros(1), jnp.cumsum(0.5 * (y[1:] + y[:-1]) * (r[1:] - r[:-1]))])
-            return G * c[dat["ix"]] / r[dat["ix"]], f
+            return G * enclosed_mass(f, dat["W"], dat["W2"], r) / (dat["Ro"] * d), f
 
         def resid(a, rho0, rs, inc, d, fm, dat):
             dm, f = dm1(a, rs, d, dat)
@@ -109,7 +107,7 @@ class Candidate:
             vp = jnp.sqrt(jnp.maximum(v2, 1e-12)) * jnp.sin(jnp.deg2rad(inc))
             r = jnp.where(dat["mask"] > 0, (dat["v"] - vp) / jnp.where(vp >= dat["v"], dat["hi"], dat["lo"]), 0.0)
             pr = jnp.array([(inc - dat["inc"]) / dat["ei"], (d - 1) / dat["ed"], (fm - 1) / dat["sf"]])
-            ok = (jnp.all(jnp.isfinite(rho0 * f) & (rho0 * f >= 0)) & (rho0 > 0) & (rs > 0) & (inc >= 0) & (inc <= 90)
+            ok = (jnp.all(jnp.isfinite(f) & (f >= 0)) & jnp.all(jnp.isfinite(rho0 * dm)) & (rho0 > 0) & (rs > 0) & (inc >= 0) & (inc <= 90)
                   & (d > 0) & (fm >= 0))
             if physical and self.lidx:          # local shape parameters: checked for every galaxy, inside the fit
                 ok = ok & phys(a)
@@ -160,7 +158,7 @@ class Candidate:
         def nll_unit(th, rr, dat):
             return nll_theta(th.at[n:n + 2].multiply(rr), dat)
 
-        self.nll_theta, self.nll_unit = nll_theta, nll_unit
+        self.nll_theta, self.nll_unit, self.dm1 = nll_theta, nll_unit, dm1
         # all shape parameters global: the condition depends on g only, checked once per g in total()/quick()
         self.phys_g = jax.jit(lambda g: phys([g[gpos[j]] for j in range(n)])) if physical and not self.lidx else None
         self.lm = jax.jit(jax.vmap(jax.vmap(lm, (0, None, None, None)), (0, None, 0, None)), static_argnums=3)
