@@ -33,7 +33,7 @@ FIELDS = ["comp", "row", "function", "global_idx", "global_values", "DL_mixed", 
 BADGAL = 1e4   # -logL of a galaxy with no valid point, so that the search can still move
 # --physical: rho(r) = rho0 f(r/rs) must be >= 0 and must not blow up at ANY radius, not only on the data grid.
 # The enclosed mass and the physical rule are in esr/fitting/mass_integral.py, shared with the per-galaxy fitter.
-from esr.fitting.mass_integral import SEGS, HDATA, RESOLVED, XG, JUMP, simpson, mass_grid, enclosed_mass, physical
+from esr.fitting.mass_integral import SEGS, HDATA, RESOLVED, XG, JUMP, simpson, mass_grid, enclosed_mass, physical as physical_rule
 
 
 class Data:
@@ -98,7 +98,7 @@ class Candidate:
         xg = jnp.asarray(XG)
 
         def phys(a, form):   # f >= 0, defined and no pole for every x > 0
-            return physical(jnp.broadcast_to(jnp.asarray(form(xg, *a), float), xg.shape))
+            return physical_rule(jnp.broadcast_to(jnp.asarray(form(xg, *a), float), xg.shape))
 
         def dm1(a, rs, d, dat):   # v_DM^2 for rho0 = 1 (inf if the mass diverges or is not resolved), f on the grid
             r = dat["R"] * d

@@ -145,7 +145,8 @@ COMP=9 USE_PHYSICAL_SCALE=0 FIT_ML=1 RUN_NAME=mightee WORKERS=200 \
 ```
 
 - Per galaxy: fit blocks (test_all + Fisher on ~1000 unique functions each), a merge,
-  match blocks (~20,000 rewrites each), and a final merge + combine_DL. The outputs are
+  match blocks (~2,000 rewrites each: a match process grows in memory with its rows), and a
+  final merge + combine_DL. The outputs are
   the same files in the same folders as a one-job-per-galaxy run.
 - Workers (a Slurm array, one core each) claim the next task whose inputs are ready, so
   the run starts on whatever cores are free and speeds up as more free up.
@@ -154,6 +155,10 @@ COMP=9 USE_PHYSICAL_SCALE=0 FIT_ML=1 RUN_NAME=mightee WORKERS=200 \
   and an interrupted fit block resumes from its checkpoint, with any number of workers.
 - Progress: `python mightee_pool.py status --pool fitting/pools/<run>_comp<N>_<rhoTag>`;
   each task's log is in that folder's `logs/`.
+- On DiRAC DIaL3 (whole 128-core nodes), `submit_mightee_pool_dial.sh` runs the same pool with
+  `WORKERS_PER_NODE` workers per node job (`mightee_node_dial.sh`); `ACCOUNT` and `PARTITION` are
+  required, and `NODES`, `WALLTIME`, `ROWS_PER_BLOCK` (default 1000) set the size of the run. Lower
+  `WORKERS_PER_NODE` if a node runs out of memory (`sacct -o MaxRSS`).
 - The same blocks can be run by hand: `run_esr_mightee.py ... --stage fit --block k
   --nblocks K`, then `--stage merge-fit --nblocks K`, `--stage match --block k --nblocks M`
   and `--stage merge-match --nblocks M` (see `run_esr_mightee.py --help`).

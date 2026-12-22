@@ -30,7 +30,8 @@
 #   WORKERS      number of workers (array size, max 1001 per submission; default 100)
 #   MAX_RUNNING  at most this many running at once (default: no limit)
 #   MEM_GB       memory per worker (default 8)
-#   FUNCS_PER_BLOCK (default 1000), ROWS_PER_BLOCK (default 20000): block sizes
+#   FUNCS_PER_BLOCK (default 1000), ROWS_PER_BLOCK (default 2000): block sizes (a match process
+#                grows in memory with its rows: 20000 rows ran out of 8 GB)
 #   GALAXY_FILE (default galaxy_names.txt), DATA_FILE (default: the catalogue), PYTHON_BIN
 #   RERUN=1      start these galaxies from scratch (removes their markers, checkpoints and
 #                partial files, and the pool's records) -- only while no workers are running.
@@ -73,7 +74,7 @@ fi
 "$python_bin" mightee_pool.py make-tasks --pool "$pool" --comp "$comp" --galaxy-file "$galaxy_file" \
     --data-file "$data_file" --run-name "$run_name" --fn-library-dir "$fn_library_dir" \
     --python "$python_bin" $phys_flag $ml_flag \
-    --funcs-per-block "${FUNCS_PER_BLOCK:-1000}" --rows-per-block "${ROWS_PER_BLOCK:-20000}" || exit 1
+    --funcs-per-block "${FUNCS_PER_BLOCK:-1000}" --rows-per-block "${ROWS_PER_BLOCK:-2000}" || exit 1
 
 mkdir -p "$pool/slurm"
 array="1-${workers}"
