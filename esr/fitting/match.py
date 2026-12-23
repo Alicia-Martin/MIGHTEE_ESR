@@ -809,16 +809,12 @@ def main(comp, likelihood, tmax=5, print_frequency=1000, try_integration=False,
     _inc_d_sigma_cache = {}
 
     if all_galaxy_fisher is not None:
-        for _idx in range(all_galaxy_fisher.shape[0]):
-            _f_inc, _f_d = all_galaxy_fisher[_idx, 0], all_galaxy_fisher[_idx, 1]
-            _sigma_inc = 1.0 / np.sqrt(_f_inc) if (np.isfinite(_f_inc) and _f_inc > 0) else np.inf
-            _sigma_d = 1.0 / np.sqrt(_f_d) if (np.isfinite(_f_d) and _f_d > 0) else np.inf
-            if fit_ml:
-                _f_f = all_galaxy_fisher[_idx, 3 + 2 * max_param_total]
-                _sigma_f = 1.0 / np.sqrt(_f_f) if (np.isfinite(_f_f) and _f_f > 0) else np.inf
-                _inc_d_sigma_cache[_idx] = (_sigma_inc, _sigma_d, _sigma_f)
-            else:
-                _inc_d_sigma_cache[_idx] = (_sigma_inc, _sigma_d)
+        # Seed only the functions whose saved Inc, D (and f) Fisher diagonals are all usable. An inf seeded here
+        # would be taken as resolved in _deltas_at, skipping the fallbacks and pricing Inc, D, f at their cheapest.
+        _cols = [0, 1] + ([3 + 2 * max_param_total] if fit_ml else [])
+        for _idx, _fd in enumerate(all_galaxy_fisher[:, _cols]):
+            if np.all(np.isfinite(_fd) & (_fd > 0)):
+                _inc_d_sigma_cache[_idx] = tuple(1.0 / np.sqrt(_fd))
 
     previous = None
     if only_rows is not None:
